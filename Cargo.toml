@@ -20,7 +20,7 @@ name = "sia-dc09-dev-receiver"
 path = "src/main.rs"
 
 [dependencies]
-aes = "0.8"
+aes = "0.9"
 cbc = { version = "0.1", features = ["alloc"] }
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
