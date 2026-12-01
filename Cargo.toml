@@ -1,19 +1,31 @@
 [package]
 name = "sia-dc09-dev-receiver"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Developer receiver for testing SIA DC-09 alarm integrations"
+description = "SIA DC-09 debug and development toolkit: receiver, panel simulator, frame decoder and proxy"
+repository = "https://github.com/artis101/sia-dc09-dev-receiver"
 license = "BSD-2-Clause"
 readme = "README.md"
 keywords = ["sia", "dc09", "alarm", "receiver", "testing"]
-categories = ["command-line-utilities", "development-tools::testing"]
+categories = ["command-line-utilities", "development-tools::testing", "network-programming"]
+exclude = [".github/", "contrib/", "scripts/"]
+
+[lib]
+name = "sia_dc09"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sia-dc09-dev-receiver"
+path = "src/main.rs"
 
 [dependencies]
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [profile.release]

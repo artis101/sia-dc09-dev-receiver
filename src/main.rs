@@ -1,905 +1,1228 @@
-#[cfg(test)]
-use aes::cipher::BlockEncryptMut;
-use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
-use clap::Parser;
-#[cfg(unix)]
-use std::fs::OpenOptions;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use sia_dc09::client::{Client, check_reply};
+use sia_dc09::crypto::{self, Key};
+use sia_dc09::decode::{self, KeyRing, ReplyKind, Window, show, show_bytes};
+use sia_dc09::frame::{Corrupt, Data, Encryption, Message};
+use sia_dc09::log::{self, Format, Output};
+use sia_dc09::net::IpNet;
+use sia_dc09::proxy::Proxy;
+use sia_dc09::server::{Config, Faults, Limits, Policy, Receiver, ReplyMode};
+use sia_dc09::stream::trim_delimiters;
+use sia_dc09::timestamp::{Timestamp, now_unix};
+use sia_dc09::{codes, frame};
+use std::io::{BufRead, Write};
+use std::net::{TcpListener, UdpSocket};
 use std::path::PathBuf;
-use std::process;
+use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
-type Aes192CbcDec = cbc::Decryptor<aes::Aes192>;
-type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
-#[cfg(test)]
-type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
-
-const LF: u8 = 0x0A;
-const CR: u8 = 0x0D;
 const PID_FILE: &str = "/var/run/sia-dc09-dev-receiver.pid";
 const LOG_FILE: &str = "/var/log/sia-dc09-dev-receiver.log";
 
-/// Maximum bytes buffered while waiting for a complete LF..CR frame.
-/// Prevents unbounded memory growth from a sender that streams data
-/// without ever emitting the closing CR.
-const MAX_BUFFER_SIZE: usize = 64 * 1024;
-
-/// Maximum number of concurrently handled client connections.
-static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
-const MAX_CONNECTIONS: usize = 64;
-
-/// RAII guard that releases a connection slot when dropped.
-struct ConnectionGuard;
-
-impl ConnectionGuard {
-    fn acquire() -> Option<ConnectionGuard> {
-        ACTIVE_CONNECTIONS
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < MAX_CONNECTIONS).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| ConnectionGuard)
-    }
-}
-
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-#[derive(Parser, Clone)]
+#[derive(Parser)]
 #[command(
     name = "sia-dc09-dev-receiver",
-    about = "Developer receiver for SIA DC-09 integrations"
+    version,
+    about = "SIA DC-09 debug and development toolkit",
+    long_about = "SIA DC-09 debug and development toolkit.\n\n\
+        Run without a subcommand to start the receiver (same as `listen`).\n\
+        This is a development aid, not a certified alarm receiver.",
+    args_conflicts_with_subcommands = true
 )]
-struct Args {
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Cmd>,
+
+    #[command(flatten)]
+    listen: ListenArgs,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the receiver: accept, explain and answer DC-09 messages (default)
+    Listen(ListenArgs),
+    /// Act as an alarm panel: send an event or heartbeat and check the reply
+    Send(SendArgs),
+    /// Build a frame and print it without sending
+    Encode(EncodeArgs),
+    /// Explain frames given as arguments or on stdin (text, hex or capture lines)
+    Decode(DecodeArgs),
+    /// Relay between a panel and its real receiver, explaining both directions
+    Proxy(ProxyArgs),
+    /// Re-send frames from a capture file
+    Replay(ReplayArgs),
+    /// Look up SIA and Contact ID event codes
+    Codes(CodesArgs),
+}
+
+#[derive(Args, Clone)]
+struct KeyArgs {
+    /// AES key: 32/48/64 hex digits, or 16/24/32 characters with an
+    /// `ascii:` prefix. Repeat to try several. Prefer --key-file or the
+    /// environment variable: command lines are visible to other local users
+    #[arg(
+        short,
+        long,
+        env = "SIA_DC09_KEY",
+        hide_env_values = true,
+        value_name = "KEY"
+    )]
+    key: Vec<String>,
+
+    /// Read keys from a file, one per line (`KEY` or `ACCOUNT=KEY`; # comments)
+    #[arg(long, value_name = "PATH")]
+    key_file: Option<PathBuf>,
+
+    /// Key for one account, tried first for that account (ACCOUNT=KEY)
+    #[arg(long, value_name = "ACCOUNT=KEY")]
+    account_key: Vec<String>,
+
+    /// Extra AES-CBC IV to try (32 hex digits). The standard IV is all
+    /// zeros and is always tried; this is for non-standard devices
+    #[arg(long, value_name = "HEX")]
+    iv: Option<String>,
+}
+
+#[derive(Args, Clone)]
+struct OutputArgs {
+    /// Output format
+    #[arg(long, value_enum, default_value_t = FormatArg::Text)]
+    format: FormatArg,
+
+    /// Show every header field and the raw frame
+    #[arg(short, long)]
+    verbose: bool,
+
+    /// Append every raw frame (both directions) to this file as JSON lines
+    #[arg(long, value_name = "PATH")]
+    capture: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FormatArg {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq)]
+enum Transport {
+    Tcp,
+    Udp,
+    Both,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CorruptArg {
+    Crc,
+    Length,
+}
+
+impl From<CorruptArg> for Corrupt {
+    fn from(c: CorruptArg) -> Corrupt {
+        match c {
+            CorruptArg::Crc => Corrupt::Crc,
+            CorruptArg::Length => Corrupt::Length,
+        }
+    }
+}
+
+#[derive(Args, Clone)]
+struct ListenArgs {
     /// Port to listen on
     #[arg(short, long, default_value_t = 1111)]
     port: u16,
 
-    /// Address to bind the listener to
+    /// Address to bind to (use 127.0.0.1 to accept local connections only)
     #[arg(long, default_value = "0.0.0.0")]
     bind: String,
 
-    /// Reply mode: ACK, NAK, or DUH
+    /// Transports to listen on
+    #[arg(long, value_enum, default_value_t = Transport::Both)]
+    transport: Transport,
+
+    /// Reply mode: ACK, NAK or DUH (always that answer), AUTO (behave like
+    /// a standard receiver) or NONE (never answer)
     #[arg(short, long, default_value = "ACK")]
     reply: String,
 
-    /// Idle socket timeout in seconds (0 = no timeout)
+    /// Idle TCP connection timeout in seconds (0 = no timeout)
     #[arg(short, long, default_value_t = 60)]
     idle: u64,
 
-    /// AES encryption key (hex; 16/24/32 bytes for AES-128/192/256)
-    #[arg(short, long, default_value = "DEADBEEFCAFEBABEDEADBEEFCAFEBABE")]
-    key: String,
+    #[command(flatten)]
+    keys: KeyArgs,
 
-    /// AES-CBC initialization vector (hex; exactly 16 bytes).
-    /// Defaults to 16 zero bytes. Many panels derive the IV from the
-    /// account number instead — pass that value here to decrypt them.
-    #[arg(long, default_value = "00000000000000000000000000000000")]
-    iv: String,
+    #[command(flatten)]
+    output: OutputArgs,
 
-    /// Run as daemon in background
+    /// Only accept peers from this address or CIDR range (repeatable)
+    #[arg(long, value_name = "IP[/LEN]")]
+    allow: Vec<String>,
+
+    /// Hardened mode: requires --account-key; only encrypted messages from
+    /// configured accounts with a valid timestamp are acknowledged, only
+    /// the standard encryption layout is accepted, replies follow the
+    /// standard (implies --reply AUTO)
+    #[arg(long)]
+    strict: bool,
+
+    /// Reject unencrypted messages
+    #[arg(long)]
+    require_encryption: bool,
+
+    /// Reject accounts without an --account-key
+    #[arg(long)]
+    known_accounts_only: bool,
+
+    /// Do not compare message timestamps with the local clock
+    #[arg(long, conflicts_with = "strict")]
+    no_time_check: bool,
+
+    /// Accepted timestamp window: seconds in the past
+    #[arg(long, default_value_t = 40, value_name = "SECS")]
+    window_past: u32,
+
+    /// Accepted timestamp window: seconds in the future
+    #[arg(long, default_value_t = 20, value_name = "SECS")]
+    window_future: u32,
+
+    /// Warn when an account that has reported goes silent for this long
+    #[arg(long, value_name = "SECS")]
+    supervision: Option<u64>,
+
+    /// Run this program for every accepted message (no shell; details in
+    /// SIA_* environment variables, JSON on stdin)
+    #[arg(long, value_name = "PROGRAM")]
+    exec: Option<PathBuf>,
+
+    /// Fault injection: delay every reply by this many milliseconds
+    #[arg(long, default_value_t = 0, value_name = "MS")]
+    reply_delay: u64,
+
+    /// Fault injection: withhold every Nth reply
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    drop_every: u64,
+
+    /// Fault injection: send replies with a wrong CRC or length field
+    #[arg(long, value_enum, value_name = "FIELD")]
+    corrupt_reply: Option<CorruptArg>,
+
+    /// Maximum simultaneous TCP connections
+    #[arg(long, default_value_t = 64)]
+    max_connections: usize,
+
+    /// Maximum simultaneous TCP connections from one address
+    #[arg(long, default_value_t = 8)]
+    max_connections_per_ip: usize,
+
+    /// Run as a background daemon (Unix only)
     #[arg(short, long)]
     daemon: bool,
 
-    /// PID file path
+    /// PID file path (daemon mode)
     #[arg(long, default_value = PID_FILE)]
     pid_file: PathBuf,
 
-    /// Log file path (used in daemon mode; foreground logs to stdout)
+    /// Log file path (daemon mode; foreground logs to stdout)
     #[arg(short, long, default_value = LOG_FILE)]
     log_file: PathBuf,
 }
 
-fn crc16_ibm(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0x0000;
-    for &byte in data {
-        crc ^= byte as u16;
-        for _ in 0..8 {
-            let lsb = crc & 1;
-            crc >>= 1;
-            if lsb != 0 {
-                crc ^= 0xA001;
+#[derive(Args, Clone)]
+struct MessageArgs {
+    /// Account number (3-16 hex digits)
+    #[arg(short, long, default_value = "1234")]
+    account: String,
+
+    /// Message type: sia (SIA-DCS), cid (ADM-CID), null (supervision
+    /// heartbeat), or any other literal ID token
+    #[arg(short = 't', long = "type", default_value = "sia")]
+    kind: String,
+
+    /// Event data placed after `#account|`, e.g. "Nri1/BA1001" for SIA or
+    /// "1130 01 005" for Contact ID [default: a test report]
+    #[arg(short, long)]
+    event: Option<String>,
+
+    /// Complete content of the data block, replacing `#account|event`
+    #[arg(long, conflicts_with = "event")]
+    body: Option<String>,
+
+    /// Extended data block, e.g. M0026B9E4268B (repeatable)
+    #[arg(short, long)]
+    xdata: Vec<String>,
+
+    /// Sequence number (0-9999)
+    #[arg(short, long, default_value_t = 1)]
+    seq: u16,
+
+    /// Receiver number (hex digits after R; omitted by default)
+    #[arg(long)]
+    receiver: Option<String>,
+
+    /// Account prefix (hex digits after L)
+    #[arg(long, default_value = "0")]
+    prefix: String,
+
+    /// Leave out the timestamp
+    #[arg(long)]
+    no_timestamp: bool,
+
+    /// Shift the timestamp by this many seconds (test clock-skew handling)
+    #[arg(
+        long,
+        default_value_t = 0,
+        allow_hyphen_values = true,
+        value_name = "SECS"
+    )]
+    time_offset: i64,
+
+    /// Send unencrypted even though a key was given
+    #[arg(long)]
+    plain: bool,
+
+    /// Deliberately break the CRC or length field
+    #[arg(long, value_enum, value_name = "FIELD")]
+    corrupt: Option<CorruptArg>,
+
+    #[command(flatten)]
+    keys: KeyArgs,
+}
+
+#[derive(Args, Clone)]
+struct SendArgs {
+    /// Receiver to send to
+    #[arg(default_value = "127.0.0.1:1111", value_name = "HOST:PORT")]
+    target: String,
+
+    /// Use UDP instead of TCP
+    #[arg(short, long)]
+    udp: bool,
+
+    #[command(flatten)]
+    message: MessageArgs,
+
+    /// Number of messages to send (sequence number increments)
+    #[arg(short = 'n', long, default_value_t = 1)]
+    count: u32,
+
+    /// Seconds between messages when --count > 1
+    #[arg(long, default_value_t = 1.0, value_name = "SECS")]
+    interval: f64,
+
+    /// Seconds to wait for a reply
+    #[arg(long, default_value_t = 5.0, value_name = "SECS")]
+    timeout: f64,
+
+    /// Retransmissions of an unanswered message
+    #[arg(long, default_value_t = 0)]
+    retries: u32,
+
+    /// Open a new TCP connection for every message
+    #[arg(long)]
+    reconnect: bool,
+
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
+#[derive(Args, Clone)]
+struct EncodeArgs {
+    #[command(flatten)]
+    message: MessageArgs,
+
+    /// Write the raw frame bytes to stdout instead of a description
+    #[arg(long)]
+    raw: bool,
+}
+
+#[derive(Args, Clone)]
+struct DecodeArgs {
+    /// Frames to decode; read from stdin (one per line) when omitted
+    frames: Vec<String>,
+
+    /// Treat input as hex even if it does not look like it
+    #[arg(long)]
+    hex: bool,
+
+    /// Compare timestamps with the current time (off by default, since
+    /// decoded frames are usually old)
+    #[arg(long)]
+    check_time: bool,
+
+    /// Output one JSON object per frame
+    #[arg(long)]
+    json: bool,
+
+    #[command(flatten)]
+    keys: KeyArgs,
+}
+
+#[derive(Args, Clone)]
+struct ProxyArgs {
+    /// Real receiver to forward to
+    #[arg(value_name = "UPSTREAM_HOST:PORT")]
+    upstream: String,
+
+    /// Port the panel connects to
+    #[arg(short, long, default_value_t = 1111)]
+    port: u16,
+
+    /// Address to bind to
+    #[arg(long, default_value = "0.0.0.0")]
+    bind: String,
+
+    /// Only accept panels from this address or CIDR range (repeatable)
+    #[arg(long, value_name = "IP[/LEN]")]
+    allow: Vec<String>,
+
+    #[command(flatten)]
+    keys: KeyArgs,
+
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
+#[derive(Args, Clone)]
+struct ReplayArgs {
+    /// Capture file written with --capture
+    file: PathBuf,
+
+    /// Receiver to send to
+    #[arg(default_value = "127.0.0.1:1111", value_name = "HOST:PORT")]
+    target: String,
+
+    /// Use UDP instead of TCP
+    #[arg(short, long)]
+    udp: bool,
+
+    /// Rebuild each message with the current time (needs the key for
+    /// encrypted captures); otherwise frames are sent byte-for-byte
+    #[arg(long)]
+    retime: bool,
+
+    /// Seconds between frames
+    #[arg(long, default_value_t = 0.2, value_name = "SECS")]
+    interval: f64,
+
+    /// Seconds to wait for each reply
+    #[arg(long, default_value_t = 5.0, value_name = "SECS")]
+    timeout: f64,
+
+    #[command(flatten)]
+    keys: KeyArgs,
+}
+
+#[derive(Args, Clone)]
+struct CodesArgs {
+    /// Code (e.g. BA or 130) or text to search for; lists everything if omitted
+    query: Option<String>,
+}
+
+type Res<T> = Result<T, String>;
+
+fn secs(value: f64, what: &str) -> Res<Duration> {
+    if value.is_finite() && (0.0..=86_400.0).contains(&value) {
+        Ok(Duration::from_secs_f64(value))
+    } else {
+        Err(format!("{what} must be between 0 and 86400 seconds"))
+    }
+}
+
+impl KeyArgs {
+    fn account_key(spec: &str, origin: &str) -> Res<(String, Key)> {
+        let (acct, key) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("{origin}: expected ACCOUNT=KEY"))?;
+        let acct = acct.trim();
+        if acct.is_empty() || acct.len() > 16 || !acct.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("{origin}: account must be 1-16 hex digits"));
+        }
+        // Never echo the key text in an error message.
+        let key = crypto::parse_key(key.trim())
+            .map_err(|e| format!("{origin}: {e}"))?
+            .with_label(format!("account {acct} key"));
+        Ok((acct.to_string(), key))
+    }
+
+    fn ring(&self) -> Res<KeyRing> {
+        let mut ring = KeyRing::default();
+        let mut add_global = |text: &str, origin: String| -> Res<()> {
+            let candidates = crypto::key_candidates(text).map_err(|e| format!("{origin}: {e}"))?;
+            for k in candidates {
+                ring.keys.push(k.with_label(origin.clone()));
+            }
+            Ok(())
+        };
+        for (i, k) in self.key.iter().enumerate() {
+            add_global(k, format!("key {}", i + 1))?;
+        }
+        let mut file_accounts = Vec::new();
+        if let Some(path) = &self.key_file {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read key file {}: {e}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(path) {
+                    if meta.permissions().mode() & 0o077 != 0 {
+                        eprintln!(
+                            "warning: key file {} is readable by other users; chmod 600 it",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let origin = format!("{} line {}", path.display(), n + 1);
+                if line.contains('=') {
+                    file_accounts.push(Self::account_key(line, &origin)?);
+                } else {
+                    add_global(line, origin)?;
+                }
             }
         }
+        for spec in &self.account_key {
+            ring.accounts
+                .push(Self::account_key(spec, "--account-key")?);
+        }
+        ring.accounts.extend(file_accounts);
+        if let Some(iv) = &self.iv {
+            ring.iv = crypto::parse_iv(iv)?;
+        }
+        Ok(ring)
     }
-    crc
 }
 
-fn parse_key(hex_str: &str) -> Vec<u8> {
-    let clean = hex_str.strip_prefix("0x").unwrap_or(hex_str);
-    let bytes = hex::decode(clean).expect("Invalid hex in --key");
-    match bytes.len() {
-        16 | 24 | 32 => bytes,
-        _ => {
-            eprintln!("AES key must be 16, 24, or 32 bytes (got {})", bytes.len());
-            std::process::exit(1);
+impl OutputArgs {
+    fn output(&self) -> Res<Output> {
+        let format = match self.format {
+            FormatArg::Text => Format::Text,
+            FormatArg::Json => Format::Json,
+        };
+        let out = Output::stdout(format, self.verbose);
+        match &self.capture {
+            Some(path) => out
+                .with_capture(path)
+                .map_err(|e| format!("cannot open capture file {}: {e}", path.display())),
+            None => Ok(out),
         }
     }
 }
 
-fn parse_iv(hex_str: &str) -> [u8; 16] {
-    let clean = hex_str.strip_prefix("0x").unwrap_or(hex_str);
-    let bytes = hex::decode(clean).expect("Invalid hex in --iv");
-    bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
-        eprintln!(
-            "AES IV must be exactly 16 bytes / 32 hex chars (got {} bytes)",
-            v.len()
-        );
-        std::process::exit(1);
+fn parse_allow(list: &[String]) -> Res<Vec<IpNet>> {
+    list.iter().map(|s| IpNet::parse(s)).collect()
+}
+
+fn parse_reply(s: &str) -> Res<ReplyMode> {
+    Ok(match s.to_ascii_uppercase().as_str() {
+        "ACK" => ReplyMode::Fixed(ReplyKind::Ack),
+        "NAK" => ReplyMode::Fixed(ReplyKind::Nak),
+        "DUH" => ReplyMode::Fixed(ReplyKind::Duh),
+        "AUTO" => ReplyMode::Auto,
+        "NONE" | "SILENT" => ReplyMode::Silent,
+        _ => {
+            return Err(format!(
+                "invalid reply mode {s:?}: use ACK, NAK, DUH, AUTO or NONE"
+            ));
+        }
     })
 }
 
-fn try_decrypt(ct: &[u8], key: &[u8], iv: &[u8; 16]) -> Option<String> {
-    let pt = match key.len() {
-        16 => Aes128CbcDec::new(key.into(), iv.into())
-            .decrypt_padded_vec_mut::<Pkcs7>(ct)
-            .ok()?,
-        24 => Aes192CbcDec::new(key.into(), iv.into())
-            .decrypt_padded_vec_mut::<Pkcs7>(ct)
-            .ok()?,
-        32 => Aes256CbcDec::new(key.into(), iv.into())
-            .decrypt_padded_vec_mut::<Pkcs7>(ct)
-            .ok()?,
-        _ => return None,
-    };
-    String::from_utf8(pt).ok()
-}
-
-fn decrypt_payload(hex_ct: &str, key: &[u8], iv: &[u8; 16]) -> Option<String> {
-    let ct = hex::decode(hex_ct).ok()?;
-    if ct.len() % 16 != 0 || ct.is_empty() {
-        return None;
-    }
-    try_decrypt(&ct, key, iv)
-}
-
-/// Parsed SIA DC-09 header fields
-struct SiaHeader<'a> {
-    seq: &'a str,
-    receiver: Option<&'a str>,
-    prefix_acct: Option<&'a str>,
-    encrypted: bool,
-}
-
-fn build_reply(
-    kind: &str,
-    seq: &str,
-    receiver: Option<&str>,
-    prefix_acct: Option<&str>,
-) -> Vec<u8> {
-    let mut reply_middle = format!("\"{kind}\"{seq}");
-    if let Some(r) = receiver {
-        reply_middle.push_str(r);
-    }
-    if let Some(a) = prefix_acct {
-        reply_middle.push_str(a);
+fn bind_addr(bind: &str, port: u16) -> String {
+    if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{bind}]:{port}")
     } else {
-        reply_middle.push_str("L0");
-    }
-    let len_field = format!("0{:03X}", reply_middle.len());
-    let crc = crc16_ibm(reply_middle.as_bytes());
-    let crc_field = format!("{crc:04X}");
-
-    let mut frame = Vec::new();
-    frame.push(LF);
-    frame.extend_from_slice(crc_field.as_bytes());
-    frame.extend_from_slice(len_field.as_bytes());
-    frame.extend_from_slice(reply_middle.as_bytes());
-    frame.push(CR);
-    frame
-}
-
-/// Parse the header after the ID token: SEQ R? A? Lx #acct? [body] _ts?
-/// Returns (SiaHeader, remainder starting at '[')
-fn parse_header<'a>(id: &'a str, after_id: &'a str) -> Option<(SiaHeader<'a>, &'a str)> {
-    let encrypted = id.starts_with('*');
-
-    // Sequence number: 4 digits
-    if after_id.len() < 4 {
-        return None;
-    }
-    let seq = &after_id[..4];
-    let rest = &after_id[4..];
-
-    // Optional Rxx..x (receiver number)
-    let (receiver, rest) = if let Some(stripped) = rest.strip_prefix('R') {
-        // R followed by digits up to next letter
-        let end = stripped
-            .find(|c: char| c.is_ascii_alphabetic() || c == '#' || c == '[')
-            .map(|p| p + 1)
-            .unwrap_or(rest.len());
-        (Some(&rest[..end]), &rest[end..])
-    } else {
-        (None, rest)
-    };
-
-    // Optional Axx..x (area/line) — skip it
-    let rest = if let Some(stripped) = rest.strip_prefix('A') {
-        let end = stripped
-            .find(|c: char| c.is_ascii_alphabetic() || c == '#' || c == '[')
-            .map(|p| p + 1)
-            .unwrap_or(rest.len());
-        &rest[end..]
-    } else {
-        rest
-    };
-
-    // Lx — account prefix length (digits after 'L' give the length)
-    let (prefix_acct, rest) = if let Some(stripped) = rest.strip_prefix('L') {
-        let digit_end = stripped
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(stripped.len());
-        let prefix_len: usize = stripped[..digit_end].parse().unwrap_or(0);
-        let l_field_end = 1 + digit_end + prefix_len;
-        if l_field_end > rest.len() {
-            return None;
-        }
-        (Some(&rest[..l_field_end]), &rest[l_field_end..])
-    } else {
-        return None;
-    };
-
-    Some((
-        SiaHeader {
-            seq,
-            receiver,
-            prefix_acct,
-            encrypted,
-        },
-        rest,
-    ))
-}
-
-fn parse_and_log_payload(remainder: &str) {
-    // remainder = #acct[body]_timestamp  OR  [body]_timestamp  OR  [body]  OR  #acct[]
-    // Find the bracket-enclosed body
-    let bracket_start = match remainder.find('[') {
-        Some(p) => p,
-        None => {
-            eprintln!("  ! missing '[' in payload");
-            return;
-        }
-    };
-    let bracket_end = match remainder.find(']') {
-        Some(p) => p,
-        None => {
-            eprintln!("  ! missing ']' in payload");
-            return;
-        }
-    };
-
-    let prefix = &remainder[..bracket_start]; // e.g. "#acct" or ""
-    let body = &remainder[bracket_start + 1..bracket_end];
-    let after_bracket = &remainder[bracket_end + 1..];
-
-    // Optional timestamp: _HH:MM:SS,MM-DD-YYYY
-    let timestamp = if let Some(ts) = after_bracket.strip_prefix('_') {
-        let clean: String = ts
-            .chars()
-            .filter(|c| c.is_ascii_graphic() || *c == ' ')
-            .collect::<String>()
-            .trim()
-            .to_string();
-        if clean.is_empty() { None } else { Some(clean) }
-    } else {
-        None
-    };
-
-    // Account from prefix (#acct) or from body (#acct|event)
-    let prefix_acct = prefix.strip_prefix('#');
-
-    if body.is_empty() {
-        // NULL / supervision poll
-        if let Some(acct) = prefix_acct {
-            println!("  Type     : NULL (supervision)");
-            println!("  Account  : {acct}");
-        } else {
-            println!("  Type     : NULL (supervision)");
-        }
-    } else {
-        // Parse body: #account|Nri0/CODE^text^text...
-        let parts: Vec<&str> = body.split('^').collect();
-        let head = parts[0];
-
-        if let Some(rest) = head.strip_prefix('#') {
-            if let Some(pipe) = rest.find('|') {
-                let account = &rest[..pipe];
-                let event = &rest[pipe + 1..];
-                println!("  Account  : {account}");
-                println!("  Event    : {event}");
-            } else {
-                println!("  Account  : {rest}");
-            }
-        } else if let Some(acct) = prefix_acct {
-            println!("  Account  : {acct}");
-            println!("  Data     : {head}");
-        } else {
-            println!("  Data     : {head}");
-        }
-
-        let texts: Vec<&str> = parts[1..]
-            .iter()
-            .copied()
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !texts.is_empty() {
-            println!("  Texts    : {texts:?}");
-        }
-    }
-
-    if let Some(ts) = timestamp {
-        println!("  Timestamp: {ts}");
-    }
-}
-
-fn handle_client(stream: TcpStream, config: Arc<Args>, key: Vec<u8>, iv: [u8; 16]) {
-    let peer = stream
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".into());
-    println!("+ Connection from {peer}");
-
-    let mut stream = stream;
-    if config.idle > 0 {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(config.idle)));
-    }
-    let _ = stream.set_nodelay(true);
-
-    let mut rx = Vec::new();
-    let mut buf = [0u8; 4096];
-
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                rx.extend_from_slice(&buf[..n]);
-                process_frames(&mut rx, &mut stream, &config, &key, &iv);
-                // If a sender streams data without ever emitting the closing
-                // CR, drop the buffered garbage instead of growing forever.
-                if rx.len() > MAX_BUFFER_SIZE {
-                    eprintln!(
-                        "! Receive buffer from {peer} exceeded {} bytes without a complete frame; dropping buffered data",
-                        rx.len()
-                    );
-                    rx.clear();
-                }
-            }
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                println!("- Idle timeout for {peer}");
-                break;
-            }
-            Err(e) => {
-                eprintln!("- Socket error for {peer}: {e}");
-                break;
-            }
-        }
-    }
-    println!("- Disconnected {peer}");
-}
-
-fn process_frames(
-    rx: &mut Vec<u8>,
-    stream: &mut TcpStream,
-    config: &Args,
-    key: &[u8],
-    iv: &[u8; 16],
-) {
-    loop {
-        let lf_pos = match rx.iter().position(|&b| b == LF) {
-            Some(p) => p,
-            None => return,
-        };
-        let cr_pos = match rx[lf_pos + 1..].iter().position(|&b| b == CR) {
-            Some(p) => lf_pos + 1 + p,
-            None => return,
-        };
-
-        let frame = rx[lf_pos + 1..cr_pos].to_vec();
-        rx.drain(..=cr_pos);
-
-        let ascii = match std::str::from_utf8(&frame) {
-            Ok(s) => s,
-            Err(_) => {
-                eprintln!("! Non-ASCII frame, sending DUH");
-                let _ = stream.write_all(&build_reply("DUH", "0000", None, None));
-                continue;
-            }
-        };
-
-        if ascii.len() < 8 {
-            eprintln!("! Frame too short ({} bytes), sending DUH", ascii.len());
-            let _ = stream.write_all(&build_reply("DUH", "0000", None, None));
-            continue;
-        }
-
-        let crc_str = &ascii[..4];
-        let len_str = &ascii[4..8];
-        let middle = &ascii[8..];
-
-        // Verify length
-        let declared_len = match u16::from_str_radix(&len_str[1..], 16) {
-            Ok(n) => n as usize,
-            Err(_) => {
-                eprintln!("! Bad length field: {len_str}");
-                let _ = stream.write_all(&build_reply("DUH", "0000", None, None));
-                continue;
-            }
-        };
-        if declared_len != middle.len() {
-            eprintln!(
-                "! Length mismatch: declared {declared_len} vs actual {}",
-                middle.len()
-            );
-            let _ = stream.write_all(&build_reply("DUH", "0000", None, None));
-            continue;
-        }
-
-        // Verify CRC (case-insensitive: some senders emit lowercase hex)
-        let calc_crc = format!("{:04X}", crc16_ibm(middle.as_bytes()));
-        if !calc_crc.eq_ignore_ascii_case(crc_str) {
-            eprintln!("! CRC mismatch: got {crc_str}, expected {calc_crc}");
-            let _ = stream.write_all(&build_reply("DUH", "0000", None, None));
-            continue;
-        }
-
-        // Extract ID token: "SIA-DCS" or "*SIA-DCS" or "NULL" etc.
-        if !middle.starts_with('"') {
-            eprintln!("! Frame does not start with an ID token quote");
-            let duh = build_reply("DUH", "0000", None, None);
-            let _ = stream.write_all(&duh);
-            continue;
-        }
-        let id_end = match middle[1..].find('"') {
-            Some(p) => p + 2,
-            None => {
-                eprintln!("! Missing ID token closing quote");
-                let duh = build_reply("DUH", "0000", None, None);
-                let _ = stream.write_all(&duh);
-                continue;
-            }
-        };
-
-        let id_token = &middle[1..id_end - 1];
-        let after_id = &middle[id_end..];
-
-        let (header, remainder) = match parse_header(id_token, after_id) {
-            Some(h) => h,
-            None => {
-                eprintln!("! Failed to parse header: {after_id}");
-                let duh = build_reply("DUH", "0000", None, None);
-                let _ = stream.write_all(&duh);
-                continue;
-            }
-        };
-
-        let is_null = id_token == "NULL" || id_token == "*NULL";
-
-        if is_null {
-            println!(">> NULL (supervision poll) seq={}", header.seq);
-            parse_and_log_payload(remainder);
-        } else if header.encrypted {
-            println!(">> SIA event received (encrypted) seq={}", header.seq);
-            // Find bracket-enclosed ciphertext
-            let bracket_start = remainder.find('[');
-            let bracket_end = remainder.find(']');
-            if let (Some(bs), Some(be)) = (bracket_start, bracket_end) {
-                let hex_ct = &remainder[bs + 1..be];
-                let after_bracket = &remainder[be + 1..];
-                let prefix = &remainder[..bs];
-
-                match decrypt_payload(hex_ct, key, iv) {
-                    Some(plaintext) => {
-                        println!("  Decrypted: {plaintext}");
-                        // If decrypted text already contains brackets, use it directly
-                        if plaintext.contains('[') && plaintext.contains(']') {
-                            let synth = format!("{prefix}{plaintext}{after_bracket}");
-                            parse_and_log_payload(&synth);
-                        } else {
-                            let synth = format!("{prefix}[{plaintext}]{after_bracket}");
-                            parse_and_log_payload(&synth);
-                        }
-                    }
-                    None => {
-                        eprintln!("  ! Decryption failed (wrong key?)");
-                        println!("  Ciphertext: {hex_ct}");
-                    }
-                }
-            } else {
-                // No brackets — ciphertext is placed directly after header
-                // (brackets are inside the encrypted payload)
-                // remainder may be: #acct<hex>_ts, #acct<hex>, <hex>_ts, or just <hex>
-                let (prefix, hex_part) = if let Some(stripped) = remainder.strip_prefix('#') {
-                    // Has #acct prefix — find where hex starts (first non-alphanumeric after #)
-                    let acct_end = stripped
-                        .find(|c: char| !c.is_ascii_alphanumeric())
-                        .map(|p| p + 1)
-                        .unwrap_or(remainder.len());
-                    (&remainder[..acct_end], &remainder[acct_end..])
-                } else {
-                    ("", remainder)
-                };
-                // Split off _timestamp suffix if present
-                let hex_ct = if let Some(ts_pos) = hex_part.find('_') {
-                    &hex_part[..ts_pos]
-                } else {
-                    hex_part.trim_end()
-                };
-                let hex_ct = hex_ct.trim();
-                if hex_ct.is_empty() {
-                    eprintln!("  ! empty encrypted payload (remainder: {remainder:?})");
-                } else {
-                    match decrypt_payload(hex_ct, key, iv) {
-                        Some(plaintext) => {
-                            println!("  Decrypted: {plaintext}");
-                            let synth = if plaintext.contains('[') {
-                                format!("{prefix}{plaintext}")
-                            } else {
-                                format!("{prefix}[{plaintext}]")
-                            };
-                            parse_and_log_payload(&synth);
-                        }
-                        None => {
-                            eprintln!("  ! Decryption failed (wrong key?)");
-                            eprintln!("  Remainder: {remainder:?}");
-                            println!("  Ciphertext: {hex_ct}");
-                        }
-                    }
-                }
-            }
-        } else {
-            println!(">> SIA event received seq={}", header.seq);
-            parse_and_log_payload(remainder);
-        }
-
-        let reply = build_reply(
-            &config.reply,
-            header.seq,
-            header.receiver,
-            header.prefix_acct,
-        );
-        println!("<< Sending {} seq={}", config.reply, header.seq);
-        let _ = stream.write_all(&reply);
+        format!("{bind}:{port}")
     }
 }
 
 #[cfg(unix)]
-fn read_pid(pid_file: &PathBuf) -> Option<u32> {
-    std::fs::read_to_string(pid_file)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-}
+mod daemon {
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+    use std::time::Duration;
 
-#[cfg(unix)]
-fn daemonize(args: &Args) {
-    // Check if already running
-    if let Some(pid) = read_pid(&args.pid_file) {
-        // Check if process is alive via kill -0
-        let alive = unsafe { libc::kill(pid as i32, 0) == 0 };
-        if alive {
-            println!("Server already running (PID {pid}), restarting...");
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-            std::thread::sleep(Duration::from_millis(500));
+    fn alive(pid: i32) -> bool {
+        // SAFETY: kill with signal 0 only checks for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Is `pid` an instance of this program? Checked via /proc so that a
+    /// stale or tampered PID file can never make us signal an unrelated
+    /// process. Where /proc is unavailable the answer is "no".
+    fn is_our_process(pid: i32) -> bool {
+        let ours = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.canonicalize().ok());
+        let theirs = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+        match (ours, theirs) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
         }
     }
 
-    unsafe {
-        let pid = libc::fork();
+    /// Stop a previous instance recorded in the PID file, if it really is one.
+    pub fn stop_previous(pid_file: &Path) -> Result<(), String> {
+        let Some(pid) = std::fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|p| *p > 1)
+        else {
+            return Ok(());
+        };
+        if !alive(pid) {
+            return Ok(());
+        }
+        if !is_our_process(pid) {
+            return Err(format!(
+                "PID file {} names running process {pid}, which is not this program; \
+                 refusing to signal it. Remove the PID file if it is stale.",
+                pid_file.display()
+            ));
+        }
+        println!("Receiver already running (PID {pid}), restarting...");
+        // SAFETY: pid was verified above to be a live instance of this binary.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        for _ in 0..50 {
+            if !alive(pid) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(format!("previous instance (PID {pid}) did not exit"))
+    }
+
+    /// Detach from the terminal. Must be called before any thread is started.
+    /// `log` becomes stdout/stderr of the daemon.
+    pub fn detach(pid_file: &Path, log: File) -> Result<(), String> {
+        // SAFETY: the process is still single-threaded here, so fork is safe;
+        // the child only continues normal execution.
+        let pid = unsafe { libc::fork() };
         if pid < 0 {
-            eprintln!("fork() failed");
-            process::exit(1);
+            return Err("fork() failed".into());
         }
         if pid > 0 {
-            // Parent
             println!("Daemonized with PID {pid}");
-            if let Err(e) = std::fs::write(&args.pid_file, format!("{pid}\n")) {
-                eprintln!("Warning: could not write PID file: {e}");
+            if let Err(e) = write_pid_file(pid_file, pid) {
+                eprintln!(
+                    "warning: could not write PID file {}: {e}",
+                    pid_file.display()
+                );
             }
-            process::exit(0);
+            std::process::exit(0);
         }
-        // Child — new session
-        libc::setsid();
+        let devnull = File::open("/dev/null").map_err(|e| format!("/dev/null: {e}"))?;
+        // SAFETY: plain descriptor plumbing on descriptors we own.
+        unsafe {
+            libc::setsid();
+            libc::dup2(devnull.as_raw_fd(), 0);
+            libc::dup2(log.as_raw_fd(), 1);
+            libc::dup2(log.as_raw_fd(), 2);
+        }
+        Ok(())
+    }
 
-        // Redirect stdout/stderr to log file
-        if let Ok(file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&args.log_file)
-        {
-            let fd = file.as_raw_fd();
-            libc::dup2(fd, 1); // stdout
-            libc::dup2(fd, 2); // stderr
-            // fd stays open via dup2; the File drop is fine
-            std::mem::forget(file); // keep the fd alive
-        } else {
-            eprintln!("Warning: could not open log file {:?}", args.log_file);
-        }
+    fn write_pid_file(path: &Path, pid: i32) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Replace rather than follow whatever is at the path, so a planted
+        // symlink cannot redirect the write.
+        let _ = std::fs::remove_file(path);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        writeln!(f, "{pid}")
+    }
+
+    /// Let one-shot commands die quietly when their output pipe closes
+    /// (`… codes | head`) instead of panicking on a failed print. Never used
+    /// for the long-running network commands, which must survive EPIPE.
+    pub fn default_sigpipe() {
+        // SAFETY: resetting a signal disposition to its default is always sound.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+
+    pub fn is_root() -> bool {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
     }
 }
 
-#[cfg(not(unix))]
-fn daemonize(_args: &Args) {
-    eprintln!("--daemon is only supported on Unix-like platforms");
-    process::exit(1);
-}
-
-fn main() {
-    let args = Args::parse();
-
-    if !matches!(args.reply.as_str(), "ACK" | "NAK" | "DUH") {
-        eprintln!("Invalid reply mode: {}. Use ACK, NAK, or DUH.", args.reply);
-        process::exit(1);
-    }
-
-    if args.daemon {
-        daemonize(&args);
-    }
-
-    let key = parse_key(&args.key);
-    let iv = parse_iv(&args.iv);
-    let config = Arc::new(args.clone());
-
-    let bind_addr = format!("{}:{}", config.bind, config.port);
-    let listener = match TcpListener::bind(&bind_addr) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("Failed to bind {bind_addr}: {e}");
-            process::exit(1);
+fn listen(args: ListenArgs) -> Res<ExitCode> {
+    let mut keys = args.keys.ring()?;
+    let mut reply = parse_reply(&args.reply)?;
+    let mut policy = Policy {
+        require_encryption: args.require_encryption,
+        known_accounts_only: args.known_accounts_only,
+    };
+    if args.strict {
+        if keys.accounts.is_empty() {
+            return Err("--strict needs at least one --account-key ACCOUNT=KEY (or ACCOUNT=KEY lines in --key-file)".into());
         }
+        policy = Policy {
+            require_encryption: true,
+            known_accounts_only: true,
+        };
+        keys.standard_only = true;
+        // Global keys would let any account use them; strict mode binds
+        // each account to its own key.
+        keys.keys.clear();
+        reply = ReplyMode::Auto;
+    }
+    if policy.known_accounts_only && keys.accounts.is_empty() {
+        return Err("--known-accounts-only needs at least one --account-key".into());
+    }
+    let allow = parse_allow(&args.allow)?;
+    if args.max_connections == 0 || args.max_connections_per_ip == 0 {
+        return Err("connection limits must be at least 1".into());
+    }
+    let cfg = Config {
+        reply,
+        keys,
+        window: Window {
+            past: args.window_past as i64,
+            future: args.window_future as i64,
+        },
+        check_time: !args.no_time_check,
+        faults: Faults {
+            delay: Duration::from_millis(args.reply_delay.min(600_000)),
+            drop_every: args.drop_every,
+            corrupt: args.corrupt_reply.map(Into::into).unwrap_or_default(),
+        },
+        policy,
+        limits: Limits {
+            max_connections: args.max_connections,
+            max_connections_per_ip: args.max_connections_per_ip,
+            idle: Duration::from_secs(args.idle),
+            // In hardened mode an unauthenticated peer must not be able to
+            // fill the disk through the log.
+            reject_log_rate: args.strict.then_some(10),
+            ..Limits::default()
+        },
+        allow,
+        supervision: args.supervision.map(Duration::from_secs),
+        exec: args.exec.clone(),
     };
 
-    println!(
-        "SIA DC-09 Dev Receiver listening on {bind_addr} (reply={}, idle={}s)",
-        config.reply, config.idle
-    );
+    #[cfg(unix)]
+    if args.daemon {
+        daemon::stop_previous(&args.pid_file)?;
+    }
+    #[cfg(not(unix))]
+    if args.daemon {
+        return Err("--daemon is only supported on Unix-like platforms".into());
+    }
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                // Refuse connections beyond the concurrency cap instead of
-                // spawning unbounded threads.
-                let Some(_guard) = ConnectionGuard::acquire() else {
-                    eprintln!(
-                        "! Connection limit ({MAX_CONNECTIONS}) reached, rejecting {}",
-                        stream
-                            .peer_addr()
-                            .map(|a| a.to_string())
-                            .unwrap_or_else(|_| "unknown".into())
-                    );
-                    drop(stream);
-                    continue;
-                };
-                let cfg = Arc::clone(&config);
-                let k = key.clone();
-                std::thread::spawn(move || {
-                    handle_client(stream, cfg, k, iv);
-                    drop(_guard);
-                });
+    // Bind before detaching so that failures are reported to the caller.
+    let addr = bind_addr(&args.bind, args.port);
+    let tcp = match args.transport {
+        Transport::Tcp | Transport::Both => {
+            Some(TcpListener::bind(&addr).map_err(|e| format!("failed to bind tcp {addr}: {e}"))?)
+        }
+        Transport::Udp => None,
+    };
+    let udp = match args.transport {
+        Transport::Udp | Transport::Both => {
+            Some(UdpSocket::bind(&addr).map_err(|e| format!("failed to bind udp {addr}: {e}"))?)
+        }
+        Transport::Tcp => None,
+    };
+    let out = args.output.output()?;
+
+    #[cfg(unix)]
+    {
+        if daemon::is_root() {
+            eprintln!(
+                "warning: running as root is not needed for ports above 1023; use an unprivileged user"
+            );
+        }
+        if args.daemon {
+            let log = log::open_private_append(&args.log_file)
+                .map_err(|e| format!("cannot open log file {}: {e}", args.log_file.display()))?;
+            daemon::detach(&args.pid_file, log)?;
+        }
+    }
+
+    let loopback = args
+        .bind
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    let rx = Arc::new(Receiver::new(cfg, out));
+    rx.out.status(&format!(
+        "SIA DC-09 receiver listening on {addr} ({}; reply={}; idle={}s{})",
+        match args.transport {
+            Transport::Tcp => "tcp",
+            Transport::Udp => "udp",
+            Transport::Both => "tcp+udp",
+        },
+        if args.strict { "AUTO" } else { &args.reply },
+        args.idle,
+        if args.strict { "; strict" } else { "" },
+    ));
+    if !args.strict && !loopback && rx.cfg.allow.is_empty() {
+        rx.out.status(
+            "note: accepting messages from any host without authentication — fine for a test bench; \
+             see --allow, --strict and SECURITY.md before exposing this to an untrusted network",
+        );
+    }
+
+    let mut threads = Vec::new();
+    if let Some(socket) = udp {
+        let rx = Arc::clone(&rx);
+        threads.push(std::thread::spawn(move || rx.run_udp(socket)));
+    }
+    if rx.cfg.supervision.is_some() {
+        let rx = Arc::clone(&rx);
+        threads.push(std::thread::spawn(move || rx.run_watchdog()));
+    }
+    match tcp {
+        Some(listener) => rx.run_tcp(listener),
+        None => {
+            for t in threads {
+                let _ = t.join();
             }
-            Err(e) => eprintln!("Accept error: {e}"),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A message plus how to put it on the wire.
+struct Outgoing {
+    message: Message,
+    key: Option<Key>,
+    corrupt: Corrupt,
+    keys: KeyRing,
+}
+
+impl Outgoing {
+    fn frame(&self) -> Vec<u8> {
+        let enc = self.key.as_ref().map(|k| Encryption {
+            key: &k.bytes,
+            pad: None,
+        });
+        self.message.encode(enc.as_ref(), self.corrupt)
+    }
+
+    fn stamp(&mut self, offset: i64) {
+        self.message.data.timestamp = Some(Timestamp::from_unix(now_unix() + offset).to_string());
+    }
+}
+
+fn build_outgoing(args: &MessageArgs) -> Res<Outgoing> {
+    let keys = args.keys.ring()?;
+    let (id, default_event) = match args.kind.to_ascii_lowercase().as_str() {
+        "sia" | "sia-dcs" => ("SIA-DCS".to_string(), Some("Nri0/RP0000")),
+        "cid" | "adm-cid" => ("ADM-CID".to_string(), Some("1602 00 000")),
+        "null" => ("NULL".to_string(), None),
+        _ => (args.kind.clone(), None),
+    };
+    let clean = |what: &str, s: &str| -> Res<()> {
+        if s.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+            Ok(())
+        } else {
+            Err(format!("{what} must be printable ASCII"))
+        }
+    };
+    clean("--type", &id)?;
+    clean("--account", &args.account)?;
+    if args.seq > 9999 {
+        return Err("--seq must be 0-9999".into());
+    }
+    let body = match (&args.body, &args.event, default_event) {
+        (Some(body), _, _) => body.clone(),
+        (None, Some(event), _) => format!("#{}|{event}", args.account),
+        (None, None, Some(event)) => format!("#{}|{event}", args.account),
+        (None, None, None) => String::new(),
+    };
+    clean("event data", &body)?;
+    for x in &args.xdata {
+        clean("--xdata", x)?;
+    }
+    let key = if args.plain {
+        None
+    } else {
+        keys.candidates(Some(&args.account))
+            .first()
+            .map(|k| (*k).clone())
+    };
+    let mut out = Outgoing {
+        message: Message {
+            id,
+            seq: format!("{:04}", args.seq),
+            receiver: args.receiver.clone(),
+            prefix: Some(args.prefix.clone()),
+            account: Some(args.account.clone()),
+            data: Data {
+                body,
+                xdata: args.xdata.clone(),
+                timestamp: None,
+            },
+        },
+        key,
+        corrupt: args.corrupt.map(Into::into).unwrap_or_default(),
+        keys,
+    };
+    if !args.no_timestamp {
+        out.stamp(args.time_offset);
+    } else if out.key.is_some() {
+        eprintln!("note: sending an encrypted message without a timestamp violates the standard");
+    }
+    Ok(out)
+}
+
+fn encode(args: EncodeArgs) -> Res<ExitCode> {
+    let out = build_outgoing(&args.message)?;
+    let frame = out.frame();
+    if args.raw {
+        std::io::stdout()
+            .write_all(&frame)
+            .map_err(|e| e.to_string())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("Text : {}", show_bytes(&frame));
+    println!("Hex  : {}", hex::encode_upper(&frame));
+    if let Ok(d) = decode::decode(
+        &frame[1..frame.len() - 1],
+        &out.keys,
+        None,
+        Window::default(),
+    ) {
+        print!("{}", d.render_text("  ", true));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Print a reply (or its absence); returns true if it is a clean ACK.
+fn report_reply(out: &Output, sent: &Outgoing, reply: Option<Vec<u8>>, peer: &str) -> bool {
+    let Some(raw) = reply else {
+        out.status("<< no reply before the timeout");
+        return false;
+    };
+    let mut wire = vec![frame::LF];
+    wire.extend_from_slice(&raw);
+    wire.push(frame::CR);
+    out.capture(log::Dir::Rx, "reply", peer, &wire);
+    match check_reply(&sent.message, sent.key.is_some(), &raw, &sent.keys) {
+        Ok((d, problems)) => {
+            let mut block = format!("{} << {}\n", log::clock(), d.headline());
+            if out.verbose {
+                block.push_str(&format!("     Raw       : {}\n", show_bytes(&raw)));
+            }
+            block.push_str(&d.render_text("     ", out.verbose));
+            for p in &problems {
+                block.push_str(&format!(
+                    "     ! {}: {} [{}]\n",
+                    p.severity, p.message, p.code
+                ));
+            }
+            out.text(&block);
+            let ok = d.frame.id == "ACK"
+                && !d.has_errors()
+                && problems
+                    .iter()
+                    .all(|p| p.severity != frame::Severity::Error);
+            out.json(
+                &sia_dc09::json::Object::new()
+                    .str("event", "reply")
+                    .bool("ok", ok)
+                    .raw("message", &d.to_json())
+                    .finish(),
+            );
+            ok
+        }
+        Err(e) => {
+            out.status(&format!("<< unparseable reply: {e}: {}", show_bytes(&raw)));
+            false
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn frame_middle(frame: &[u8]) -> &str {
-        assert_eq!(frame.first(), Some(&LF));
-        assert_eq!(frame.last(), Some(&CR));
-        let ascii = std::str::from_utf8(&frame[1..frame.len() - 1]).unwrap();
-        &ascii[8..]
+fn send(args: SendArgs) -> Res<ExitCode> {
+    let mut outgoing = build_outgoing(&args.message)?;
+    let out = args.output.output()?;
+    let timeout = secs(args.timeout, "--timeout")?;
+    let interval = secs(args.interval, "--interval")?;
+    let mut client = Client::new(&args.target, args.udp, timeout)
+        .map_err(|e| format!("{}: {e}", args.target))?;
+    let peer = client.addr().to_string();
+    let transport = if args.udp { "udp" } else { "tcp" };
+    let mut all_ok = true;
+    for i in 0..args.count.max(1) {
+        if i > 0 {
+            std::thread::sleep(interval);
+            let next = (args.message.seq as u32 + i) % 10000;
+            outgoing.message.seq = format!("{next:04}");
+            if !args.message.no_timestamp {
+                outgoing.stamp(args.message.time_offset);
+            }
+        }
+        let frame = outgoing.frame();
+        let mut ok = false;
+        for attempt in 0..=args.retries {
+            out.capture(log::Dir::Tx, transport, &peer, &frame);
+            let label = if attempt > 0 {
+                format!(" (retry {attempt})")
+            } else {
+                String::new()
+            };
+            let mut block = format!(
+                "{} >> {transport} {peer} {} seq={}{}{label}\n",
+                log::clock(),
+                show(&outgoing.message.id),
+                outgoing.message.seq,
+                if outgoing.key.is_some() {
+                    " (encrypted)"
+                } else {
+                    ""
+                },
+            );
+            if out.verbose {
+                block.push_str(&format!("     Raw       : {}\n", show_bytes(&frame)));
+            }
+            out.text(&block);
+            match client.exchange(&frame) {
+                Ok(reply) => {
+                    let answered = reply.is_some();
+                    ok = report_reply(&out, &outgoing, reply, &peer);
+                    if answered {
+                        break;
+                    }
+                }
+                Err(e) => out.status(&format!("!! {transport} {peer}: {e}")),
+            }
+        }
+        all_ok &= ok;
+        if args.reconnect {
+            client.disconnect();
+        }
     }
+    Ok(if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
 
-    #[test]
-    fn crc16_ibm_matches_standard_check_value() {
-        assert_eq!(crc16_ibm(b"123456789"), 0xBB3D);
+/// Turn user-supplied text into frame bytes (between LF and CR).
+fn input_to_frame(text: &str, force_hex: bool) -> Res<Vec<u8>> {
+    let text = text.trim();
+    if text.starts_with('{') {
+        let cap = log::parse_capture_line(text).ok_or("not a capture line")?;
+        return Ok(trim_delimiters(&cap.bytes).to_vec());
     }
-
-    #[test]
-    fn build_reply_includes_valid_crc_length_and_default_prefix() {
-        let frame = build_reply("ACK", "0042", None, None);
-        let ascii = std::str::from_utf8(&frame[1..frame.len() - 1]).unwrap();
-        let crc = &ascii[..4];
-        let len = &ascii[4..8];
-        let middle = &ascii[8..];
-
-        assert_eq!(middle, "\"ACK\"0042L0");
-        assert_eq!(usize::from_str_radix(&len[1..], 16).unwrap(), middle.len());
-        assert_eq!(crc, format!("{:04X}", crc16_ibm(middle.as_bytes())));
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let looks_hex = compact.len() >= 16
+        && compact.len() % 2 == 0
+        && compact.bytes().all(|b| b.is_ascii_hexdigit())
+        && (compact.starts_with("0A") || compact.starts_with("0a"));
+    if force_hex || looks_hex {
+        let bytes = hex::decode(&compact).map_err(|e| format!("invalid hex: {e}"))?;
+        return Ok(trim_delimiters(&bytes).to_vec());
     }
+    let text = text.replace("<LF>", "").replace("<CR>", "");
+    Ok(trim_delimiters(text.as_bytes()).to_vec())
+}
 
-    #[test]
-    fn build_reply_preserves_receiver_and_account_prefix() {
-        let frame = build_reply("NAK", "0007", Some("R12"), Some("L4ACCT"));
-
-        assert_eq!(frame_middle(&frame), "\"NAK\"0007R12L4ACCT");
+fn decode_cmd(args: DecodeArgs) -> Res<ExitCode> {
+    let keys = args.keys.ring()?;
+    let inputs: Vec<String> = if args.frames.is_empty() {
+        std::io::stdin()
+            .lock()
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| !l.trim().is_empty())
+            .collect()
+    } else {
+        args.frames.clone()
+    };
+    if inputs.is_empty() {
+        return Err("nothing to decode: pass a frame as an argument or on stdin".into());
     }
-
-    #[test]
-    fn parse_header_handles_receiver_area_prefix_and_remainder() {
-        let (header, remainder) =
-            parse_header("SIA-DCS", "0001R22A01L4ACCT[#ACCT|Nri0/BA]").unwrap();
-
-        assert_eq!(header.seq, "0001");
-        assert_eq!(header.receiver, Some("R22"));
-        assert_eq!(header.prefix_acct, Some("L4ACCT"));
-        assert!(!header.encrypted);
-        assert_eq!(remainder, "[#ACCT|Nri0/BA]");
+    let now = args.check_time.then(now_unix);
+    let mut clean = true;
+    for input in &inputs {
+        let result = input_to_frame(input, args.hex).and_then(|raw| {
+            decode::decode(&raw, &keys, now, Window::default()).map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(d) => {
+                clean &= !d.has_errors();
+                if args.json {
+                    println!("{}", d.to_json());
+                } else {
+                    println!("{}", d.headline());
+                    print!("{}", d.render_text("  ", true));
+                    println!();
+                }
+            }
+            Err(e) => {
+                clean = false;
+                if args.json {
+                    println!(
+                        "{}",
+                        sia_dc09::json::Object::new().str("error", &e).finish()
+                    );
+                } else {
+                    println!("cannot decode: {e}\n");
+                }
+            }
+        }
     }
+    Ok(if clean {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
 
-    #[test]
-    fn parse_header_marks_encrypted_messages() {
-        let (header, remainder) = parse_header("*SIA-DCS", "1234L0[00112233]").unwrap();
+fn proxy(args: ProxyArgs) -> Res<ExitCode> {
+    let keys = args.keys.ring()?;
+    let out = args.output.output()?;
+    let addr = bind_addr(&args.bind, args.port);
+    let listener = TcpListener::bind(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
+    let mut proxy = Proxy::new(args.upstream.clone(), keys, out);
+    proxy.allow = parse_allow(&args.allow)?;
+    proxy.out.status(&format!(
+        "proxy listening on {addr}, relaying to {}",
+        args.upstream
+    ));
+    Arc::new(proxy).run(listener);
+    Ok(ExitCode::SUCCESS)
+}
 
-        assert_eq!(header.seq, "1234");
-        assert_eq!(header.prefix_acct, Some("L0"));
-        assert!(header.encrypted);
-        assert_eq!(remainder, "[00112233]");
+fn replay(args: ReplayArgs) -> Res<ExitCode> {
+    let keys = args.keys.ring()?;
+    let text = std::fs::read_to_string(&args.file)
+        .map_err(|e| format!("cannot read {}: {e}", args.file.display()))?;
+    let frames: Vec<Vec<u8>> = text
+        .lines()
+        .filter_map(log::parse_capture_line)
+        .filter(|c| c.dir == "rx")
+        .map(|c| c.bytes)
+        .collect();
+    if frames.is_empty() {
+        return Err("no received (\"dir\":\"rx\") frames in the capture file".into());
     }
-
-    #[test]
-    fn decrypt_payload_accepts_aes_128_cbc_hex_ciphertext() {
-        let key = hex::decode("DEADBEEFCAFEBABEDEADBEEFCAFEBABE").unwrap();
-        let iv = [0u8; 16];
-        let ciphertext = Aes128CbcEnc::new(key.as_slice().into(), &iv.into())
-            .encrypt_padded_vec_mut::<Pkcs7>(b"#1234|Nri0/BA");
-        let hex_ciphertext = hex::encode(ciphertext);
-
-        assert_eq!(
-            decrypt_payload(&hex_ciphertext, &key, &iv),
-            Some("#1234|Nri0/BA".to_string())
-        );
+    let out = Output::stdout(Format::Text, false);
+    let mut client = Client::new(&args.target, args.udp, secs(args.timeout, "--timeout")?)
+        .map_err(|e| format!("{}: {e}", args.target))?;
+    let interval = secs(args.interval, "--interval")?;
+    let peer = client.addr().to_string();
+    let mut all_ok = true;
+    for (i, original) in frames.iter().enumerate() {
+        if i > 0 {
+            std::thread::sleep(interval);
+        }
+        let raw = trim_delimiters(original);
+        let decoded = decode::decode(raw, &keys, None, Window::default()).ok();
+        // Default: byte-for-byte. With --retime: same message, current time.
+        let mut sent = Outgoing {
+            message: Message::default(),
+            key: None,
+            corrupt: Corrupt::None,
+            keys: keys.clone(),
+        };
+        let mut wire = original.clone();
+        if let Some(d) = &decoded {
+            sent.message = Message {
+                id: d.frame.id.clone(),
+                seq: d.frame.seq.clone(),
+                receiver: d.frame.receiver.clone(),
+                prefix: d.frame.prefix.clone(),
+                account: d.frame.account.clone(),
+                data: d.data.clone().unwrap_or_default(),
+            };
+            sent.key = d.decryption.as_ref().map(|x| x.key.clone());
+            if args.retime {
+                if d.data.is_none() {
+                    out.status(&format!(
+                        "frame {}: cannot re-time (not decryptable); sending as captured",
+                        i + 1
+                    ));
+                } else {
+                    sent.stamp(0);
+                    wire = sent.frame();
+                }
+            }
+        }
+        out.status(&format!(
+            ">> frame {}/{}: {}",
+            i + 1,
+            frames.len(),
+            decoded
+                .as_ref()
+                .map_or_else(|| show_bytes(raw), |d| d.headline())
+        ));
+        match client.exchange(&wire) {
+            Ok(reply) => all_ok &= report_reply(&out, &sent, reply, &peer),
+            Err(e) => {
+                all_ok = false;
+                out.status(&format!("!! {e}"));
+            }
+        }
     }
+    Ok(if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
 
-    #[test]
-    fn decrypt_payload_rejects_non_block_sized_ciphertext() {
-        let key = hex::decode("DEADBEEFCAFEBABEDEADBEEFCAFEBABE").unwrap();
-        let iv = [0u8; 16];
-
-        assert_eq!(decrypt_payload("001122", &key, &iv), None);
+fn codes_cmd(args: CodesArgs) -> Res<ExitCode> {
+    let query = args.query.unwrap_or_default().to_ascii_lowercase();
+    let mut found = 0;
+    for (table, name) in [(codes::SIA_CODES, "SIA"), (codes::CID_CODES, "CID")] {
+        for (code, desc) in table {
+            let hit = query.is_empty()
+                || code.eq_ignore_ascii_case(&query)
+                || (query.len() > 2 && desc.to_ascii_lowercase().contains(&query));
+            if hit {
+                println!("{name}  {code:<4} {desc}");
+                found += 1;
+            }
+        }
     }
-
-    #[test]
-    fn decrypt_payload_honors_nonzero_iv() {
-        // Many panels derive the IV from the account number rather than
-        // using all-zero IVs; decryption must honor the configured IV.
-        let key = hex::decode("DEADBEEFCAFEBABEDEADBEEFCAFEBABE").unwrap();
-        let iv: [u8; 16] = hex::decode("00112233445566778899AABBCCDDEEFF")
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let plaintext = b"#1234|Nri1/BA";
-
-        let wrong_iv = [0u8; 16];
-        let ciphertext = Aes128CbcEnc::new(key.as_slice().into(), &iv.into())
-            .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
-
-        assert_eq!(
-            decrypt_payload(&hex::encode(&ciphertext), &key, &iv),
-            Some(String::from_utf8_lossy(plaintext).to_string())
-        );
-        assert_eq!(
-            decrypt_payload(&hex::encode(&ciphertext), &key, &wrong_iv),
-            None,
-            "decrypting with a different IV must fail"
-        );
+    if found == 0 {
+        println!("no SIA or Contact ID code matches {query:?}");
+        return Ok(ExitCode::from(2));
     }
+    Ok(ExitCode::SUCCESS)
+}
 
-    /// Connect an in-memory TCP socket pair for exercising process_frames.
-    fn tcp_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        (client, server)
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    #[cfg(unix)]
+    if matches!(
+        cli.command,
+        Some(Cmd::Encode(_) | Cmd::Decode(_) | Cmd::Codes(_))
+    ) {
+        daemon::default_sigpipe();
     }
-
-    /// Build a complete LF..CR frame with valid CRC and length fields.
-    fn frame_from_middle(middle: &str) -> Vec<u8> {
-        let mut frame = Vec::new();
-        frame.push(LF);
-        frame.extend_from_slice(format!("{:04X}", crc16_ibm(middle.as_bytes())).as_bytes());
-        frame.extend_from_slice(format!("0{:03X}", middle.len()).as_bytes());
-        frame.extend_from_slice(middle.as_bytes());
-        frame.push(CR);
-        frame
-    }
-
-    fn test_config() -> Arc<Args> {
-        Arc::new(Args::parse_from([
-            "sia-dc09-dev-receiver",
-            "--bind",
-            "127.0.0.1",
-        ]))
-    }
-
-    #[test]
-    fn process_frames_parses_frame_and_replies_ack_with_matching_seq() {
-        let (mut client, mut server) = tcp_pair();
-        let config = test_config();
-        let key = vec![0u8; 16];
-        let iv = [0u8; 16];
-
-        // The client acts as the alarm sender; process_frames runs on the
-        // receiver-side half of the connection. handle_client normally
-        // accumulates socket bytes into `rx`, so we seed it with the frame.
-        let mut rx = frame_from_middle("\"SIA-DCS\"0001L4ACCT[#ACCT|Nri0/BA]");
-        process_frames(&mut rx, &mut server, &config, &key, &iv);
-
-        let mut reply = vec![0u8; 128];
-        let n = std::io::Read::read(&mut client, &mut reply).unwrap();
-
-        let ascii = std::str::from_utf8(&reply[1..n - 1]).unwrap();
-        assert_eq!(&ascii[8..], "\"ACK\"0001L4ACCT");
-        assert_eq!(
-            &ascii[..4],
-            format!("{:04X}", crc16_ibm(&ascii.as_bytes()[8..]))
-        );
-    }
-
-    #[test]
-    fn process_frames_accepts_lowercase_crc() {
-        let (mut client, mut server) = tcp_pair();
-        let config = test_config();
-        let key = vec![0u8; 16];
-        let iv = [0u8; 16];
-
-        let middle = "\"SIA-DCS\"0002L4ACCT[#ACCT|Nri0/BA]";
-        let mut frame = Vec::new();
-        frame.push(LF);
-        // lowercase CRC on purpose
-        frame.extend_from_slice(format!("{:04x}", crc16_ibm(middle.as_bytes())).as_bytes());
-        frame.extend_from_slice(format!("0{:03X}", middle.len()).as_bytes());
-        frame.extend_from_slice(middle.as_bytes());
-        frame.push(CR);
-        let mut rx = frame;
-        process_frames(&mut rx, &mut server, &config, &key, &iv);
-
-        let mut reply = vec![0u8; 128];
-        let n = std::io::Read::read(&mut client, &mut reply).unwrap();
-
-        let ascii = std::str::from_utf8(&reply[1..n - 1]).unwrap();
-        assert_eq!(&ascii[8..], "\"ACK\"0002L4ACCT", "lowercase CRC must be accepted");
-    }
-
-    #[test]
-    fn process_frames_replies_duh_for_crc_mismatch() {
-        let (mut client, mut server) = tcp_pair();
-        let config = test_config();
-        let key = vec![0u8; 16];
-        let iv = [0u8; 16];
-
-        let middle = "\"SIA-DCS\"0003L4ACCT[#ACCT|Nri0/BA]";
-        let mut frame = Vec::new();
-        frame.push(LF);
-        frame.extend_from_slice(b"BEEF"); // deliberately wrong CRC
-        frame.extend_from_slice(format!("0{:03X}", middle.len()).as_bytes());
-        frame.extend_from_slice(middle.as_bytes());
-        frame.push(CR);
-        client.write_all(&frame).unwrap();
-
-        let mut rx = frame;
-        process_frames(&mut rx, &mut server, &config, &key, &iv);
-
-        let mut reply = vec![0u8; 128];
-        let n = std::io::Read::read(&mut client, &mut reply).unwrap();
-
-        let ascii = std::str::from_utf8(&reply[1..n - 1]).unwrap();
-        assert_eq!(&ascii[8..], "\"DUH\"0000L0");
+    let result = match cli.command {
+        None => listen(cli.listen),
+        Some(Cmd::Listen(a)) => listen(a),
+        Some(Cmd::Send(a)) => send(a),
+        Some(Cmd::Encode(a)) => encode(a),
+        Some(Cmd::Decode(a)) => decode_cmd(a),
+        Some(Cmd::Proxy(a)) => proxy(a),
+        Some(Cmd::Replay(a)) => replay(a),
+        Some(Cmd::Codes(a)) => codes_cmd(a),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }

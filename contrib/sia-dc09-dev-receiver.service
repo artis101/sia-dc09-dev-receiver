@@ -1,0 +1,41 @@
+# Hardened systemd unit for running the receiver as a service.
+# Install the binary to /usr/local/bin, put ACCOUNT=KEY lines in
+# /etc/sia-dc09/keys (mode 0600, readable via LoadCredential), then:
+#   systemctl enable --now sia-dc09-dev-receiver
+[Unit]
+Description=SIA DC-09 receiver
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/sia-dc09-dev-receiver --strict \
+    --key-file %d/keys --port 1111 --supervision 120
+LoadCredential=keys:/etc/sia-dc09/keys
+Restart=on-failure
+RestartSec=2
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+LimitNOFILE=256
+MemoryMax=64M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target
