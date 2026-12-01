@@ -11,7 +11,13 @@ pub fn string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+            // C0 and C1 controls (the latter act as terminal escape
+            // introducers) and the Unicode line separators.
+            c if (c as u32) < 0x20
+                || (0x7f..=0x9f).contains(&(c as u32))
+                || c == '\u{2028}'
+                || c == '\u{2029}' =>
+            {
                 out.push_str(&format!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
@@ -120,5 +126,6 @@ mod tests {
         assert_eq!(get_str(&json, "dir").as_deref(), Some("rx"));
         assert_eq!(get_str(&json, "text").as_deref(), Some("a\"b\\c\n\u{1}"));
         assert_eq!(get_str(&json, "missing"), None);
+        assert_eq!(string("\u{9b}31m\u{2028}"), r#""\u009b31m\u2028""#);
     }
 }

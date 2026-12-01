@@ -1,6 +1,6 @@
 [package]
 name = "sia-dc09-dev-receiver"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 description = "SIA DC-09 debug and development toolkit: receiver, panel simulator, frame decoder and proxy"

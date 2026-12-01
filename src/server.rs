@@ -2,7 +2,7 @@
 //! answers according to the configured reply mode.
 
 use crate::decode::{self, Decoded, KeyRing, ReplyKind, Window, build_reply, show, show_bytes};
-use crate::frame::{CR, Corrupt, LF};
+use crate::frame::{CR, Corrupt, LF, Severity};
 use crate::json;
 use crate::log::{Dir, Format, Output, clock};
 use crate::net::{self, IpNet};
@@ -15,6 +15,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,11 @@ pub struct Policy {
     pub require_encryption: bool,
     /// Reject accounts that have no `--account` key configured.
     pub known_accounts_only: bool,
+    /// Never answer a message that is not accepted. Different answers for
+    /// different failures (DUH for "does not decrypt", NAK for "bad
+    /// timestamp") let someone without the key probe captured ciphertext
+    /// one guess at a time; silence gives them nothing to compare.
+    pub silent_reject: bool,
 }
 
 /// Resource limits protecting the receiver from misbehaving peers.
@@ -61,8 +67,10 @@ pub struct Limits {
     pub frame_timeout: Duration,
     /// Give up on a peer that does not read our reply.
     pub write_timeout: Duration,
-    /// Maximum concurrently running `--exec` hooks.
-    pub max_hooks: usize,
+    /// Events waiting for the `--exec` hook (it runs one at a time).
+    pub hook_queue: usize,
+    /// Kill a hook that runs longer than this.
+    pub hook_timeout: Duration,
     /// Drop a TCP connection after this many consecutive frames/garbage
     /// chunks that were not accepted.
     pub max_bad_frames: u32,
@@ -80,7 +88,8 @@ impl Default for Limits {
             idle: Duration::from_secs(60),
             frame_timeout: Duration::from_secs(15),
             write_timeout: Duration::from_secs(10),
-            max_hooks: 4,
+            hook_queue: 256,
+            hook_timeout: Duration::from_secs(30),
             max_bad_frames: 64,
             reject_log_rate: None,
         }
@@ -144,6 +153,40 @@ struct State {
     reject_budget: (i64, u32, u64),
 }
 
+/// What identifies "the same message" for duplicate / replay detection.
+///
+/// The sequence number, receiver, prefix and CRC travel in the clear and
+/// can be rewritten by anyone, so they must not be part of the identity of
+/// a message whose content is known: that is the account, the data and the
+/// timestamp. Only when there is no timestamp to tell two genuine reports
+/// of the same event apart does the sequence number count. Frames whose
+/// content is unknown (undecryptable, unparseable) are compared by
+/// ciphertext or raw bytes.
+fn dedup_key(raw: &[u8], decoded: &Result<Decoded, crate::frame::FrameError>) -> Vec<u8> {
+    let Ok(d) = decoded else {
+        return raw.to_vec();
+    };
+    let account = d.account().unwrap_or("").to_ascii_uppercase();
+    match (&d.data, &d.frame.content) {
+        (Some(data), _) => {
+            let mut key = format!("{}\0{account}\0{}", d.frame.id, data.body);
+            for x in &data.xdata {
+                key.push('\0');
+                key.push_str(x);
+            }
+            match &data.timestamp {
+                Some(ts) => key.push_str(&format!("\0_{ts}")),
+                None => key.push_str(&format!("\0seq{}", d.frame.seq)),
+            }
+            key.into_bytes()
+        }
+        (None, crate::frame::Content::Encrypted { hex, .. }) => {
+            format!("{}\0{account}\0enc{hex}", d.frame.id).into_bytes()
+        }
+        _ => raw.to_vec(),
+    }
+}
+
 /// Outcome of processing one frame.
 pub struct Handled {
     /// Reply frame to send, if any.
@@ -159,8 +202,57 @@ pub struct Receiver {
     state: Mutex<State>,
     connections: AtomicUsize,
     replies: AtomicU64,
-    hooks: Arc<AtomicUsize>,
+    hook_tx: Option<SyncSender<HookJob>>,
     reject_log: Throttle,
+}
+
+/// One queued `--exec` invocation.
+struct HookJob {
+    env: Vec<(&'static str, String)>,
+    json: String,
+}
+
+/// Runs queued hooks one at a time. The program is started directly (no
+/// shell) with event details in environment variables and the JSON
+/// description on stdin, so nothing a sender transmits is ever interpreted
+/// as a command. A hook that overruns its time limit is killed.
+fn hook_worker(program: PathBuf, timeout: Duration, jobs: std::sync::mpsc::Receiver<HookJob>) {
+    for job in jobs {
+        let mut cmd = Command::new(&program);
+        cmd.envs(job.env.iter().map(|(k, v)| (*k, v.as_str())))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!("exec hook {} failed to start: {e}", program.display());
+                continue;
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "{}", job.json);
+        }
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if started.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                _ => {
+                    eprintln!(
+                        "exec hook {} killed after {} s",
+                        program.display(),
+                        timeout.as_secs()
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Releases a connection slot (global and per-IP) when dropped.
@@ -214,13 +306,36 @@ fn truncated(s: String, max: usize) -> String {
 
 impl Receiver {
     pub fn new(cfg: Config, out: Output) -> Receiver {
+        let hook_tx = cfg.exec.clone().and_then(|program| {
+            let (tx, jobs) = sync_channel(cfg.limits.hook_queue.max(1));
+            let timeout = cfg.limits.hook_timeout;
+            std::thread::Builder::new()
+                .name("exec-hook".into())
+                .spawn(move || hook_worker(program, timeout, jobs))
+                .ok()
+                .map(|_| tx)
+        });
+        // Configured accounts are supervised from start-up, so one that
+        // never reports at all is noticed too.
+        let mut state = State::default();
+        if cfg.supervision.is_some() {
+            for (account, _) in &cfg.keys.accounts {
+                state.accounts.insert(
+                    account.to_ascii_uppercase(),
+                    AccountState {
+                        last_seen: Instant::now(),
+                        alerted: false,
+                    },
+                );
+            }
+        }
         Receiver {
             cfg,
             out,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(state),
             connections: AtomicUsize::new(0),
             replies: AtomicU64::new(0),
-            hooks: Arc::new(AtomicUsize::new(0)),
+            hook_tx,
             reject_log: Throttle::default(),
         }
     }
@@ -242,6 +357,7 @@ impl Receiver {
 
     /// Reserve a connection slot for `ip`, enforcing global and per-address limits.
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Result<Slot, &'static str> {
+        let ip = net::limit_key(ip);
         let limits = &self.cfg.limits;
         let mut state = self.lock();
         if self.connections.load(Ordering::SeqCst) >= limits.max_connections {
@@ -327,6 +443,7 @@ impl Receiver {
     }
 
     fn note_account(&self, account: &str) {
+        let account = &account.to_ascii_uppercase();
         let mut state = self.lock();
         if state.accounts.len() >= MAX_TRACKED_ACCOUNTS && !state.accounts.contains_key(account) {
             return;
@@ -416,12 +533,12 @@ impl Receiver {
         wire.push(LF);
         wire.extend_from_slice(raw);
         wire.push(CR);
-        self.out.capture(Dir::Rx, transport, peer, &wire);
 
         let now = Timestamp::now();
         let check = self.cfg.check_time.then(now_unix);
         let decoded = decode::decode(raw, &self.cfg.keys, check, self.cfg.window);
-        let duplicate = self.seen_recently(raw);
+        let dedup_key = dedup_key(raw, &decoded);
+        let duplicate = self.seen_recently(&dedup_key);
 
         let mut notes: Vec<String> = Vec::new();
         if duplicate {
@@ -455,13 +572,14 @@ impl Receiver {
                     ReplyMode::Fixed(k) => Some(k),
                 };
                 let accepted = standard == Some(ReplyKind::Ack) && !d.frame.is_reply();
+                let kind = kind.filter(|_| accepted || !self.cfg.policy.silent_reject);
                 let key = d.decryption.as_ref().map(|x| x.key.bytes.clone());
                 (kind, accepted, key)
             }
         };
 
         if !duplicate {
-            self.remember(raw, accepted);
+            self.remember(&dedup_key, accepted);
         }
         if accepted {
             if let Ok(d) = &decoded {
@@ -499,6 +617,9 @@ impl Receiver {
             self.reject_log_allowed()
         };
         if let Some(unlogged) = loggable {
+            // Capture follows the same limit as the log, so neither file can
+            // be grown at will by a peer whose messages are being refused.
+            self.out.capture(Dir::Rx, transport, peer, &wire);
             if unlogged > 0 {
                 notes.push(format!(
                     "{unlogged} earlier rejected message(s) were not logged (rate limit)"
@@ -518,11 +639,11 @@ impl Receiver {
         }
 
         if accepted && !duplicate {
-            if let (Some(program), Ok(d)) = (&self.cfg.exec, &decoded) {
-                self.run_hook(program, d, peer);
+            if let Ok(d) = &decoded {
+                self.run_hook(d, peer);
             }
         }
-        if let Some(reply) = &reply {
+        if let (Some(reply), Some(_)) = (&reply, loggable) {
             self.out.capture(Dir::Tx, transport, peer, reply);
         }
         Handled {
@@ -545,7 +666,28 @@ impl Receiver {
         duplicate: bool,
         notes: &[String],
     ) {
+        let compact = !accepted && self.cfg.limits.reject_log_rate.is_some();
         match self.out.format {
+            Format::Json if compact => {
+                let (summary, codes) = match decoded {
+                    Ok(d) => (
+                        d.headline(),
+                        d.diags.iter().map(|x| json::string(x.code)).collect(),
+                    ),
+                    Err(e) => (decode::printable_line(&e.to_string()), Vec::new()),
+                };
+                self.out.json(
+                    &json::Object::new()
+                        .str("time", &Timestamp::now().iso())
+                        .str("event", "rejected")
+                        .str("transport", transport)
+                        .str("peer", peer)
+                        .str("summary", &summary)
+                        .raw("diagnostics", &json::array(codes))
+                        .raw("notes", &json::array(notes.iter().map(|n| json::string(n))))
+                        .finish(),
+                );
+            }
             Format::Text => {
                 let mut block = String::new();
                 match decoded {
@@ -555,15 +697,36 @@ impl Receiver {
                             clock(),
                             d.headline()
                         ));
-                        if self.out.verbose {
-                            block.push_str(&format!("     Raw       : {}\n", show_bytes(raw)));
+                        if compact {
+                            // Refused message under a log limit: the reasons only.
+                            for diag in d
+                                .diags
+                                .iter()
+                                .filter(|x| x.severity == Severity::Error)
+                                .take(3)
+                            {
+                                block.push_str(&format!(
+                                    "     ! {}: {} [{}]\n",
+                                    diag.severity,
+                                    decode::printable_line(&diag.message),
+                                    diag.code
+                                ));
+                            }
+                        } else {
+                            if self.out.verbose {
+                                block.push_str(&format!(
+                                    "     Raw       : {}\n",
+                                    truncated(show_bytes(raw), 2048)
+                                ));
+                            }
+                            block.push_str(&d.render_text("     ", self.out.verbose));
                         }
-                        block.push_str(&d.render_text("     ", self.out.verbose));
                     }
                     Err(e) => {
                         block.push_str(&format!(
-                            "{} >> {transport} {peer} UNPARSEABLE FRAME: {e}\n",
-                            clock()
+                            "{} >> {transport} {peer} UNPARSEABLE FRAME: {}\n",
+                            clock(),
+                            decode::printable_line(&e.to_string())
                         ));
                         block.push_str(&format!(
                             "     Raw       : {}\n",
@@ -611,16 +774,13 @@ impl Receiver {
         }
     }
 
-    /// Run the user's hook program. It is executed directly (no shell), with
-    /// event details in environment variables and the JSON description on
-    /// stdin, so nothing a sender transmits is ever interpreted as a command.
-    fn run_hook(&self, program: &PathBuf, d: &Decoded, peer: &str) {
-        if self.hooks.fetch_add(1, Ordering::SeqCst) >= self.cfg.limits.max_hooks {
-            self.hooks.fetch_sub(1, Ordering::SeqCst);
-            self.out
-                .status("exec hook skipped: too many hooks still running");
+    /// Queue the user's hook program for this message. Hooks run one at a
+    /// time on a worker thread, in arrival order, so a burst of events (or
+    /// a slow hook) delays delivery instead of dropping it.
+    fn run_hook(&self, d: &Decoded, peer: &str) {
+        let Some(tx) = &self.hook_tx else {
             return;
-        }
+        };
         let (code, zone) = match d.payload.as_ref().map(|p| &p.event) {
             Some(Event::Sia(s)) => s
                 .events
@@ -630,37 +790,27 @@ impl Receiver {
             Some(Event::Cid(c)) => (format!("{}{}", c.qualifier, c.event), c.zone.clone()),
             _ => Default::default(),
         };
-        let mut cmd = Command::new(program);
-        cmd.env("SIA_ID", show(&d.frame.id))
-            .env("SIA_ACCOUNT", show(d.account().unwrap_or("")))
-            .env("SIA_SEQ", show(&d.frame.seq))
-            .env("SIA_CODE", show(&code))
-            .env("SIA_ZONE", show(&zone))
-            .env("SIA_SUMMARY", d.event_summary())
-            .env("SIA_ENCRYPTED", if d.frame.encrypted { "1" } else { "0" })
-            .env("SIA_PEER", peer)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        let hooks = Arc::clone(&self.hooks);
-        match cmd.spawn() {
-            Ok(mut child) => {
-                let json = d.to_json();
-                let spawned = std::thread::Builder::new().spawn(move || {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = writeln!(stdin, "{json}");
-                    }
-                    let _ = child.wait();
-                    hooks.fetch_sub(1, Ordering::SeqCst);
-                });
-                if spawned.is_err() {
-                    self.hooks.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            Err(e) => {
-                self.hooks.fetch_sub(1, Ordering::SeqCst);
-                self.out.status(&format!("exec hook failed to start: {e}"));
-            }
+        let job = HookJob {
+            env: vec![
+                ("SIA_ID", show(&d.frame.id)),
+                ("SIA_ACCOUNT", show(d.account().unwrap_or(""))),
+                ("SIA_SEQ", show(&d.frame.seq)),
+                ("SIA_CODE", show(&code)),
+                ("SIA_ZONE", show(&zone)),
+                ("SIA_SUMMARY", show(&d.event_summary())),
+                (
+                    "SIA_ENCRYPTED",
+                    if d.frame.encrypted { "1" } else { "0" }.to_string(),
+                ),
+                ("SIA_PEER", peer.to_string()),
+            ],
+            json: d.to_json(),
+        };
+        if tx.try_send(job).is_err() {
+            self.out.status(&format!(
+                "EXEC HOOK QUEUE FULL: event from account {} was acknowledged but NOT passed to the hook",
+                show(d.account().unwrap_or("-"))
+            ));
         }
     }
 
@@ -711,7 +861,16 @@ impl Receiver {
         let tick = Duration::from_secs(1);
         let _ = stream.set_read_timeout(Some(tick));
 
-        self.out.status(&format!("+ tcp connection from {peer}"));
+        // Under a log limit, connection chatter is throttled as well.
+        let quiet = limits.reject_log_rate.is_some();
+        let announce = |line: String| {
+            if quiet {
+                self.log_rejection(&line);
+            } else {
+                self.out.status(&line);
+            }
+        };
+        announce(format!("+ tcp connection from {peer}"));
         let mut deframer = Deframer::new();
         let mut buf = [0u8; 4096];
         let mut last_activity = Instant::now();
@@ -721,10 +880,12 @@ impl Receiver {
             match stream.read(&mut buf) {
                 Ok(0) => break "closed by peer".to_string(),
                 Ok(n) => {
-                    last_activity = Instant::now();
                     deframer.push(&buf[..n]);
                     let mut failed = None;
                     while let Some(chunk) = deframer.next_chunk() {
+                        // Only real content counts as activity: a peer
+                        // dripping line noise must still hit the idle timeout.
+                        last_activity = Instant::now();
                         match chunk {
                             Chunk::Garbage(bytes) => {
                                 bad_streak += 1;
@@ -774,8 +935,7 @@ impl Receiver {
                 );
             }
         };
-        self.out
-            .status(&format!("- tcp {peer} disconnected ({reason})"));
+        announce(format!("- tcp {peer} disconnected ({reason})"));
     }
 
     /// Accept TCP connections forever.
@@ -822,26 +982,28 @@ impl Receiver {
         }
     }
 
-    /// Handle one UDP datagram; returns replies to send back.
-    pub fn handle_datagram(&self, data: &[u8], peer: SocketAddr) -> Vec<Vec<u8>> {
+    /// Handle one UDP datagram; returns the reply to send back, if any.
+    ///
+    /// A datagram carries one message. Only the first frame is processed,
+    /// so a single (possibly source-spoofed) datagram can never trigger
+    /// more than one reply datagram.
+    pub fn handle_datagram(&self, data: &[u8], peer: SocketAddr) -> Option<Vec<u8>> {
         let peer = peer.to_string();
         let mut deframer = Deframer::new();
         deframer.push(data);
-        let mut replies = Vec::new();
-        let mut frames = 0;
-        while let Some(chunk) = deframer.next_chunk() {
-            match chunk {
-                Chunk::Garbage(bytes) => self.report_garbage("udp", &peer, &bytes),
-                Chunk::Frame(raw) => {
-                    frames += 1;
-                    replies.extend(self.handle_frame(&raw, "udp", &peer, true).reply);
+        match deframer.next_chunk() {
+            Some(Chunk::Frame(raw)) => {
+                let reply = self.handle_frame(&raw, "udp", &peer, true).reply;
+                if deframer.buffered() > 0 {
+                    self.report_garbage("udp", &peer, &data[data.len() - deframer.buffered()..]);
                 }
+                reply
+            }
+            Some(Chunk::Garbage(_)) | None => {
+                self.report_garbage("udp", &peer, data);
+                None
             }
         }
-        if frames == 0 && deframer.buffered() > 0 {
-            self.report_garbage("udp", &peer, data);
-        }
-        replies
     }
 
     /// Receive UDP datagrams forever.
@@ -870,7 +1032,7 @@ impl Receiver {
                 ));
                 continue;
             }
-            for reply in self.handle_datagram(&buf[..n], peer) {
+            if let Some(reply) = self.handle_datagram(&buf[..n], peer) {
                 let _ = self.send_reply(&reply, |b| socket.send_to(b, peer).map(|_| ()));
             }
         }
@@ -947,6 +1109,7 @@ mod tests {
             policy: Policy {
                 require_encryption: true,
                 known_accounts_only: true,
+                silent_reject: true,
             },
             ..Config::default()
         }
@@ -1039,7 +1202,7 @@ mod tests {
 
         let plain = rx.handle_frame(inner(&event("1234", "0002", false, 0)), "tcp", "p", false);
         assert!(!plain.accepted);
-        assert!(reply_text(&plain).starts_with(r#""DUH"0002"#));
+        assert!(plain.reply.is_none());
 
         let unknown = rx.handle_frame(inner(&event("9999", "0003", true, 0)), "tcp", "p", false);
         assert!(!unknown.accepted);
@@ -1091,6 +1254,229 @@ mod tests {
         }
         let replayed = rx.handle_frame(inner(&genuine), "tcp", "attacker", false);
         assert!(replayed.duplicate, "replay must still be recognised");
+    }
+
+    /// Rewrite the unauthenticated header of a captured frame (new sequence
+    /// number, added receiver field) and fix up the CRC, as an attacker
+    /// without the key can.
+    fn rewrite_header(frame: &[u8], from: &str, to: &str) -> Vec<u8> {
+        let middle = frame::latin1(&inner(frame)[8..]).replacen(from, to, 1);
+        wrap(middle.as_bytes(), Corrupt::None)
+    }
+
+    #[test]
+    fn replay_with_rewritten_header_is_still_a_duplicate() {
+        let (rx, _) = receiver(strict_config());
+        let genuine = event("1234", "0007", true, 0);
+        assert!(rx.handle_frame(inner(&genuine), "tcp", "p", false).accepted);
+        for (from, to) in [
+            ("\"0007", "\"0008"),
+            ("\"0007L0", "\"0009R1L0"),
+            ("L0#", "L5#"),
+        ] {
+            let forged = rewrite_header(&genuine, from, to);
+            assert_ne!(forged, genuine);
+            let h = rx.handle_frame(inner(&forged), "tcp", "attacker", false);
+            assert!(
+                h.duplicate,
+                "replay via {from:?} -> {to:?} was not recognised"
+            );
+        }
+        // A genuinely new event is not a duplicate.
+        let other = Message {
+            id: "SIA-DCS".into(),
+            seq: "0007".into(),
+            receiver: None,
+            prefix: Some("0".into()),
+            account: Some("1234".into()),
+            data: Data {
+                body: "#1234|Nri1/BR1001".into(),
+                xdata: vec![],
+                timestamp: Some(Timestamp::now().to_string()),
+            },
+        }
+        .encode(
+            Some(&Encryption {
+                key: KEY.as_bytes(),
+                pad: None,
+            }),
+            Corrupt::None,
+        );
+        let h = rx.handle_frame(inner(&other), "tcp", "p", false);
+        assert!(h.accepted && !h.duplicate);
+    }
+
+    #[test]
+    fn strict_mode_gives_no_oracle_every_rejection_is_silent() {
+        let (rx, _) = receiver(strict_config());
+        let good = event("1234", "0001", true, 0);
+        // Tampered ciphertext, stale timestamp, wrong account, plaintext, junk.
+        let mut tampered = inner(&good).to_vec();
+        let n = tampered.len();
+        tampered[n - 40] ^= 1;
+        let tampered = wrap(&tampered[8..], Corrupt::None);
+        let cases = [
+            tampered,
+            event("1234", "0002", true, -3600),
+            event("9999", "0003", true, 0),
+            event("1234", "0004", false, 0),
+            wrap(
+                b"\"*SIA-DCS\"0005L0#1234[00112233445566778899AABBCCDDEEFF",
+                Corrupt::None,
+            ),
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            for datagram in [false, true] {
+                let h = rx.handle_frame(inner(case), "x", "attacker", datagram);
+                assert!(!h.accepted && h.reply.is_none(), "case {i} was answered");
+            }
+        }
+        assert!(
+            rx.handle_frame(inner(&good), "tcp", "p", false)
+                .reply
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn strict_mode_refuses_bit_flipped_event() {
+        // Body sized so that block 1 is entirely pad (the forgeable case).
+        let build = |pad: &'static str| {
+            Message {
+                id: "SIA-DCS".into(),
+                seq: "0001".into(),
+                receiver: None,
+                prefix: Some("0".into()),
+                account: Some("1234".into()),
+                data: Data {
+                    body: "#1234|Nri1/BA1^front door^".into(),
+                    xdata: vec![],
+                    timestamp: Some(Timestamp::now().to_string()),
+                },
+            }
+            .encode(
+                Some(&Encryption {
+                    key: KEY.as_bytes(),
+                    pad: Some(pad),
+                }),
+                Corrupt::None,
+            )
+        };
+        let genuine = build("P");
+        let text = frame::latin1(inner(&genuine));
+        let hex_start = text.find('[').unwrap() + 1;
+        let ct = hex::decode(&text[hex_start..]).unwrap();
+        let pt = crypto::cbc_decrypt(KEY.as_bytes(), &crypto::ZERO_IV, &ct).unwrap();
+        assert_eq!(
+            &pt[..17],
+            b"PPPPPPPPPPPPPPPP|",
+            "test needs a full block of pad"
+        );
+        // Flip "BA" -> "CL" in block 2 through ciphertext block 1.
+        let pos = pt.windows(2).position(|w| w == b"BA").unwrap();
+        let mut forged_ct = ct.clone();
+        forged_ct[pos - 16] ^= b'B' ^ b'C';
+        forged_ct[pos - 15] ^= b'A' ^ b'L';
+        let forged = wrap(
+            format!("{}{}", &text[8..hex_start], hex::encode_upper(&forged_ct)).as_bytes(),
+            Corrupt::None,
+        );
+        let (rx, _) = receiver(strict_config());
+        let h = rx.handle_frame(inner(&forged), "tcp", "attacker", false);
+        assert!(!h.accepted && h.reply.is_none());
+        assert!(
+            rx.handle_frame(inner(&genuine), "tcp", "panel", false)
+                .accepted
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_are_queued_not_dropped_and_overrunning_hooks_are_killed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sia-hook-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hook.sh");
+        let log = dir.join("events");
+        // The first event's hook hangs; later ones must still be delivered.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nif [ \"$SIA_SEQ\" = 0001 ]; then sleep 30; fi\necho \"$SIA_SEQ $SIA_CODE\" >> {}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (rx, _) = receiver(Config {
+            exec: Some(script),
+            limits: Limits {
+                hook_timeout: Duration::from_millis(300),
+                ..Limits::default()
+            },
+            ..Config::default()
+        });
+        for seq in ["0001", "0002", "0003", "0004", "0005", "0006"] {
+            let f = wrap(
+                format!("\"SIA-DCS\"{seq}L0#1234[#1234|Nri1/BA{seq}]").as_bytes(),
+                Corrupt::None,
+            );
+            assert!(rx.handle_frame(inner(&f), "tcp", "p", false).accepted);
+        }
+        let mut delivered = String::new();
+        for _ in 0..200 {
+            delivered = std::fs::read_to_string(&log).unwrap_or_default();
+            if delivered.lines().count() >= 5 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            delivered.lines().collect::<Vec<_>>(),
+            ["0002 BA", "0003 BA", "0004 BA", "0005 BA", "0006 BA"]
+        );
+    }
+
+    #[test]
+    fn line_noise_does_not_keep_a_connection_alive() {
+        let (out, log) = output(Format::Text);
+        let rx = Arc::new(Receiver::new(
+            Config {
+                limits: Limits {
+                    idle: Duration::from_millis(1500),
+                    ..Limits::default()
+                },
+                ..Config::default()
+            },
+            out,
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::clone(&rx);
+        std::thread::spawn(move || server.run_tcp(listener));
+        let mut c = TcpStream::connect(addr).unwrap();
+        let started = Instant::now();
+        let mut closed = false;
+        while started.elapsed() < Duration::from_secs(8) {
+            if c.write_all(b"\r").is_err() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(closed, "connection survived on line noise alone");
+        assert!(log.contents().contains("idle timeout"));
+    }
+
+    #[test]
+    fn configured_accounts_are_supervised_from_startup() {
+        let mut cfg = strict_config();
+        cfg.supervision = Some(Duration::from_millis(20));
+        let (rx, log) = receiver(cfg);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(rx.check_supervision(), 1);
+        assert!(log.contents().contains("account 1234"));
     }
 
     #[test]
@@ -1256,8 +1642,13 @@ mod tests {
     fn udp_datagram_roundtrip() {
         let (rx, _) = receiver(Config::default());
         let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        let replies = rx.handle_datagram(&event("1234", "0005", false, 0), peer);
-        assert_eq!(replies.len(), 1);
-        assert!(rx.handle_datagram(b"no frame here", peer).is_empty());
+        assert!(
+            rx.handle_datagram(&event("1234", "0005", false, 0), peer)
+                .is_some()
+        );
+        assert!(rx.handle_datagram(b"no frame here", peer).is_none());
+        // Many frames in one datagram still produce at most one reply.
+        let many = event("1234", "0006", false, 0).repeat(50);
+        assert!(rx.handle_datagram(&many, peer).is_some());
     }
 }

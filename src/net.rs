@@ -59,6 +59,19 @@ impl IpNet {
     }
 }
 
+/// The address a connection is counted against for per-address limits.
+/// An IPv6 host typically controls a whole /64, so those are counted
+/// together; IPv4-mapped addresses count as their IPv4 address.
+pub fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        },
+    }
+}
+
 /// `true` if `ip` is permitted: an empty allowlist permits everyone.
 pub fn allowed(allow: &[IpNet], ip: IpAddr) -> bool {
     allow.is_empty() || allow.iter().any(|n| n.contains(ip))
@@ -87,6 +100,20 @@ mod tests {
         for bad in ["", "1.2.3", "1.2.3.4/33", "::/129", "x/8"] {
             assert!(IpNet::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn limit_key_groups_ipv6_by_64() {
+        assert_eq!(
+            limit_key(ip("2001:db8:1:2:aaaa::1")),
+            limit_key(ip("2001:db8:1:2:bbbb::9"))
+        );
+        assert_ne!(
+            limit_key(ip("2001:db8:1:2::1")),
+            limit_key(ip("2001:db8:1:3::1"))
+        );
+        assert_eq!(limit_key(ip("::ffff:10.0.0.1")), ip("10.0.0.1"));
+        assert_eq!(limit_key(ip("10.0.0.1")), ip("10.0.0.1"));
     }
 
     #[test]

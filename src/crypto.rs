@@ -280,8 +280,23 @@ pub fn iv_mismatch_tail(ct: &[u8], key: &[u8]) -> Option<String> {
 }
 
 /// Decrypt accepting only the standard DC-09 layout (zero IV, leading pad).
-pub fn decrypt_standard(ct: &[u8], key: &[u8]) -> Option<Vec<u8>> {
-    cbc_decrypt(key, &ZERO_IV, ct).filter(|pt| plausible_standard(pt))
+///
+/// Unless `binary_pad` is set, the pad must also consist of printable
+/// characters. This matters for integrity: CBC has no authentication, and
+/// flipping bits in one ciphertext block edits the next plaintext block at
+/// the price of turning the flipped block into random bytes. If the pad
+/// could be anything, a full block of pad would absorb that damage and let
+/// someone without the key rewrite the event that follows it. Requiring a
+/// printable pad makes such a forgery fail except with negligible
+/// probability (about 1 in 10 million per attempt for a 16-byte pad).
+pub fn decrypt_standard(ct: &[u8], key: &[u8], binary_pad: bool) -> Option<Vec<u8>> {
+    cbc_decrypt(key, &ZERO_IV, ct).filter(|pt| {
+        plausible_standard(pt)
+            && (binary_pad || {
+                let end = pt.iter().position(|&b| b == b'|' || b == b']').unwrap_or(0);
+                printable(&pt[..end]) && !pt[..end].contains(&b'[')
+            })
+    })
 }
 
 /// Try to decrypt `ct` with one key, trying the standard layout first and the
@@ -422,6 +437,29 @@ mod tests {
         // ...but a stray ']' in random-looking data is not enough.
         let ct = cbc_encrypt(KEY, &ZERO_IV, b"ppppppppppp]pppppppppppppppppppp").unwrap();
         assert!(decrypt_auto(&ct, KEY, &ZERO_IV).is_none());
+    }
+
+    #[test]
+    fn strict_decrypt_rejects_bit_flipped_pad_block() {
+        // 16 pad bytes + "|#1234|Nri1/BA1]" + timestamp: block 1 is all pad.
+        let pt = b"PPPPPPPPPPPPPPPP|#1234|Nri1/BA1]_12:00:00,01-01-2026............";
+        assert_eq!(pt.len() % 16, 0);
+        let mut ct = cbc_encrypt(KEY, &ZERO_IV, pt).unwrap();
+        assert!(decrypt_standard(&ct, KEY, false).is_some());
+        // Attacker without the key turns "BA" into "CL" in block 2 by
+        // XORing the corresponding bytes of ciphertext block 1.
+        ct[12] ^= b'B' ^ b'C';
+        ct[13] ^= b'A' ^ b'L';
+        let forged = cbc_decrypt(KEY, &ZERO_IV, &ct).unwrap();
+        assert_eq!(&forged[16..32], b"|#1234|Nri1/CL1]");
+        assert!(
+            decrypt_standard(&ct, KEY, true).is_some(),
+            "lenient mode is fooled"
+        );
+        assert!(
+            decrypt_standard(&ct, KEY, false).is_none(),
+            "strict mode is not"
+        );
     }
 
     #[test]

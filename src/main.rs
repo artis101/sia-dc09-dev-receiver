@@ -162,10 +162,17 @@ struct ListenArgs {
 
     /// Hardened mode: requires --account-key; only encrypted messages from
     /// configured accounts with a valid timestamp are acknowledged, only
-    /// the standard encryption layout is accepted, replies follow the
-    /// standard (implies --reply AUTO)
+    /// the standard encryption layout is accepted, and anything refused
+    /// gets no answer at all (implies --reply AUTO)
     #[arg(long)]
     strict: bool,
+
+    /// With --strict: accept encrypted messages whose pad bytes are not
+    /// printable characters. Needed for panels that pad with random bytes,
+    /// but makes some messages alterable by someone without the key
+    /// (see SECURITY.md)
+    #[arg(long, requires = "strict")]
+    allow_binary_pad: bool,
 
     /// Reject unencrypted messages
     #[arg(long)]
@@ -447,6 +454,13 @@ impl KeyArgs {
     }
 
     fn ring(&self) -> Res<KeyRing> {
+        self.ring_checked(false)
+    }
+
+    /// `strict`: refuse a key file that other users can read.
+    fn ring_checked(&self, strict: bool) -> Res<KeyRing> {
+        #[cfg(not(unix))]
+        let _ = strict; // file permission bits are only checked on Unix
         let mut ring = KeyRing::default();
         let mut add_global = |text: &str, origin: String| -> Res<()> {
             let candidates = crypto::key_candidates(text).map_err(|e| format!("{origin}: {e}"))?;
@@ -467,6 +481,12 @@ impl KeyArgs {
                 use std::os::unix::fs::PermissionsExt;
                 if let Ok(meta) = std::fs::metadata(path) {
                     if meta.permissions().mode() & 0o077 != 0 {
+                        if strict {
+                            return Err(format!(
+                                "key file {} is accessible to other users; chmod 600 it (required by --strict)",
+                                path.display()
+                            ));
+                        }
                         eprintln!(
                             "warning: key file {} is readable by other users; chmod 600 it",
                             path.display()
@@ -622,6 +642,9 @@ mod daemon {
         // SAFETY: plain descriptor plumbing on descriptors we own.
         unsafe {
             libc::setsid();
+            // Files the daemon creates later are not group/world writable,
+            // whatever umask the caller had.
+            libc::umask(0o027);
             libc::dup2(devnull.as_raw_fd(), 0);
             libc::dup2(log.as_raw_fd(), 1);
             libc::dup2(log.as_raw_fd(), 2);
@@ -659,11 +682,12 @@ mod daemon {
 }
 
 fn listen(args: ListenArgs) -> Res<ExitCode> {
-    let mut keys = args.keys.ring()?;
+    let mut keys = args.keys.ring_checked(args.strict)?;
     let mut reply = parse_reply(&args.reply)?;
     let mut policy = Policy {
         require_encryption: args.require_encryption,
         known_accounts_only: args.known_accounts_only,
+        silent_reject: false,
     };
     if args.strict {
         if keys.accounts.is_empty() {
@@ -672,8 +696,10 @@ fn listen(args: ListenArgs) -> Res<ExitCode> {
         policy = Policy {
             require_encryption: true,
             known_accounts_only: true,
+            silent_reject: true,
         };
         keys.standard_only = true;
+        keys.binary_pad = args.allow_binary_pad;
         // Global keys would let any account use them; strict mode binds
         // each account to its own key.
         keys.keys.clear();
@@ -706,7 +732,7 @@ fn listen(args: ListenArgs) -> Res<ExitCode> {
             idle: Duration::from_secs(args.idle),
             // In hardened mode an unauthenticated peer must not be able to
             // fill the disk through the log.
-            reject_log_rate: args.strict.then_some(10),
+            reject_log_rate: args.strict.then_some(2),
             ..Limits::default()
         },
         allow,

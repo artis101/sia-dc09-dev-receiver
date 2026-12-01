@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.1 — 2026-12-01
+
+Fixes from an independent security review of 0.2.0. Nothing here affects 0.1.x, which had none of these features.
+
+### Security
+
+- `--strict`: a captured message could be replayed by rewriting its clear-text sequence number; replays are now recognised by content, not by raw bytes.
+- `--strict`: a message whose pad filled a whole block could be altered without the key (CBC bit-flipping). The pad must now be printable; `--allow-binary-pad` opts out for panels that need it.
+- `--strict`: refused messages are no longer answered. The `DUH`/`NAK` difference allowed probing of captured ciphertext.
+- `--exec`: hooks are queued and run in order instead of being skipped when four were busy, which let a burst suppress delivery of a real event. Overrunning hooks are killed.
+- Terminal escape sequences could reach the text log through the account-mismatch diagnostic, and C1 control characters through JSON output.
+- A peer sending line noise could hold a connection open past the idle timeout.
+- One UDP datagram containing many frames produced many replies.
+- Log growth: frames are capped at 8 KiB, findings per frame at 16, printed fields are length-limited; in strict mode refused messages are logged in brief and the capture file follows the same rate limit.
+- Proxy: per-address connection limit and logging of refused connections.
+- Existing log and capture files with wider permissions are tightened to 0600 on open; `--strict` refuses a key file other users can read.
+- `--supervision` now watches configured accounts from start-up, so one that never reports is flagged.
+
 ## 0.2.0 — 2026-12-01
 
 The receiver grew into a toolkit. Existing command lines keep working, with the behaviour changes listed below.

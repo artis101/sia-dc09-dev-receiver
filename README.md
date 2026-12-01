@@ -106,7 +106,7 @@ sia-dc09-dev-receiver --corrupt-reply crc       # answer with a broken CRC
 sia-dc09-dev-receiver --reply auto --exec ./contrib/notify-hook.sh
 ```
 
-The program is started directly (no shell) for each accepted, non-duplicate message, with `SIA_ID`, `SIA_ACCOUNT`, `SIA_SEQ`, `SIA_CODE`, `SIA_ZONE`, `SIA_SUMMARY`, `SIA_ENCRYPTED` and `SIA_PEER` in its environment and the full JSON description on stdin.
+The program is started directly (no shell) for each accepted, non-duplicate message, one at a time in arrival order (a hook that runs longer than 30 s is killed), with `SIA_ID`, `SIA_ACCOUNT`, `SIA_SEQ`, `SIA_CODE`, `SIA_ZONE`, `SIA_SUMMARY`, `SIA_ENCRYPTED` and `SIA_PEER` in its environment and the full JSON description on stdin.
 
 ## Encryption
 
@@ -196,7 +196,7 @@ By default this tool is a test bench: it accepts anything from anyone and says `
 sia-dc09-dev-receiver --strict --key-file keys.txt --allow 192.168.1.50 --bind 192.168.1.10
 ```
 
-`--strict` acknowledges only encrypted messages from accounts listed in the key file (`ACCOUNT=KEY` lines), with a timestamp inside the window, in the standard encryption layout; everything else is refused, and logging of refused messages is rate limited.
+`--strict` acknowledges only encrypted messages from accounts listed in the key file (`ACCOUNT=KEY` lines), with a timestamp inside the window, in the standard encryption layout. Everything else gets no answer at all, and logging of refused messages is rate limited. If your panel pads encrypted messages with random bytes it will be refused until you add `--allow-binary-pad`; read the trade-off in SECURITY.md first.
 
 [SECURITY.md](SECURITY.md) has the threat model, the built-in protections, the limits of what this tool can promise, and how to report a vulnerability. `contrib/sia-dc09-dev-receiver.service` is a locked-down systemd unit.
 
@@ -215,8 +215,8 @@ The protocol code is also a Rust library (`sia_dc09`): frame parsing and buildin
 Tagged releases build binaries for common Linux, macOS and Windows targets through GitHub Actions:
 
 ```sh
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.2.1
+git push origin v0.2.1
 ```
 
 ## Development

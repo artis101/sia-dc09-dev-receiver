@@ -10,7 +10,7 @@ docker run --rm \
   -v "$(pwd)":/home/rust/src \
   -w /home/rust/src \
   "$IMAGE" \
-  cargo build --release --target "$TARGET"
+  cargo build --release --locked --target "$TARGET"
 
 ls -lh "${OUT_DIR}/${BIN_NAME}"
 echo "Binary: ${OUT_DIR}/${BIN_NAME}"

@@ -9,10 +9,11 @@ use crate::log::{Dir, Format, Output, clock};
 use crate::net::{self, IpNet};
 use crate::stream::{Chunk, Deframer};
 use crate::timestamp::{Timestamp, now_unix};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub struct Proxy {
@@ -24,7 +25,11 @@ pub struct Proxy {
     pub max_connections: usize,
     /// Close a relayed connection after this much silence in one direction.
     pub idle: Duration,
+    /// Simultaneous connections allowed from one address.
+    pub max_connections_per_ip: usize,
     active: AtomicUsize,
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
+    last_reject_log: AtomicI64,
 }
 
 impl Proxy {
@@ -36,7 +41,45 @@ impl Proxy {
             allow: Vec::new(),
             max_connections: 32,
             idle: Duration::from_secs(300),
+            max_connections_per_ip: 4,
             active: AtomicUsize::new(0),
+            per_ip: Mutex::new(HashMap::new()),
+            last_reject_log: AtomicI64::new(0),
+        }
+    }
+
+    /// Log a refused connection, at most once per second.
+    fn log_rejection(&self, addr: SocketAddr, why: &str) {
+        let now = now_unix();
+        if self.last_reject_log.swap(now, Ordering::SeqCst) != now {
+            self.out
+                .status(&format!("rejected connection from {addr}: {why}"));
+        }
+    }
+
+    /// Reserve a slot for `ip`; `false` if a limit is reached.
+    fn acquire(&self, ip: IpAddr) -> Result<(), &'static str> {
+        let mut per_ip = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if self.active.load(Ordering::SeqCst) >= self.max_connections {
+            return Err("connection limit reached");
+        }
+        let n = per_ip.entry(ip).or_insert(0);
+        if *n >= self.max_connections_per_ip {
+            return Err("per-address connection limit reached");
+        }
+        *n += 1;
+        self.active.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn release(&self, ip: IpAddr) {
+        let mut per_ip = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        if let Some(n) = per_ip.get_mut(&ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                per_ip.remove(&ip);
+            }
         }
     }
 
@@ -178,10 +221,12 @@ impl Proxy {
                 continue;
             };
             if !net::allowed(&self.allow, addr.ip()) {
+                self.log_rejection(addr, "not in --allow list");
                 continue;
             }
-            if self.active.fetch_add(1, Ordering::SeqCst) >= self.max_connections {
-                self.active.fetch_sub(1, Ordering::SeqCst);
+            let key = net::limit_key(addr.ip());
+            if let Err(why) = self.acquire(key) {
+                self.log_rejection(addr, why);
                 continue;
             }
             let proxy = Arc::clone(self);
@@ -190,10 +235,10 @@ impl Proxy {
                 .stack_size(256 * 1024)
                 .spawn(move || {
                     proxy.relay(stream, addr);
-                    proxy.active.fetch_sub(1, Ordering::SeqCst);
+                    proxy.release(key);
                 });
             if spawned.is_err() {
-                self.active.fetch_sub(1, Ordering::SeqCst);
+                self.release(key);
             }
         }
     }

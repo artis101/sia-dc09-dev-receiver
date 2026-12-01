@@ -2,9 +2,11 @@
 
 use crate::frame::{CR, LF};
 
-/// Maximum bytes buffered while waiting for a complete frame. Prevents
-/// unbounded memory growth from a sender that never emits the closing CR.
-pub const MAX_BUFFER: usize = 64 * 1024;
+/// Maximum bytes buffered while waiting for a complete frame. The DC-09
+/// length field (`0LLL`) cannot describe more than 4095 bytes and real
+/// frames are well under 1 KiB, so anything larger is not a frame. Keeping
+/// this small bounds memory per connection and the size of every log entry.
+pub const MAX_BUFFER: usize = 8 * 1024;
 
 /// Something found in the byte stream.
 #[derive(Debug, Clone, PartialEq, Eq)]

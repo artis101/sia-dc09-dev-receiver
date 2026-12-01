@@ -133,9 +133,10 @@ fn strict_mode_requires_account_keys_and_rejects_plaintext() {
 
     let (server, _out) = start(&["--strict", "--account-key", "1234=ascii:0123456789abcdef"]);
     let target = format!("127.0.0.1:{}", server.port);
-    let (code, text) = run(&["send", &target, "-a", "1234"]);
+    // Refused messages get no answer at all in strict mode.
+    let (code, text) = run(&["send", &target, "-a", "1234", "--timeout", "0.5"]);
     assert_eq!(code, 2, "{text}");
-    assert!(text.contains("DUH"), "{text}");
+    assert!(text.contains("no reply"), "{text}");
     let (code, text) = run(&[
         "send",
         &target,
@@ -155,9 +156,11 @@ fn strict_mode_requires_account_keys_and_rejects_plaintext() {
         "ascii:0123456789abcdef",
         "--time-offset",
         "-3600",
+        "--timeout",
+        "0.5",
     ]);
     assert_eq!(code, 2, "{text}");
-    assert!(text.contains("NAK"), "{text}");
+    assert!(text.contains("no reply"), "{text}");
 }
 
 #[test]

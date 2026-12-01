@@ -22,6 +22,11 @@ pub struct KeyRing {
     /// fallbacks). Use for anything other than debugging: every extra
     /// accepted layout widens what a forged ciphertext can get away with.
     pub standard_only: bool,
+    /// With `standard_only`: also accept pad bytes that are not printable
+    /// characters. Some panels pad with random bytes; accepting them makes
+    /// certain messages forgeable without the key (see
+    /// [`crypto::decrypt_standard`]).
+    pub binary_pad: bool,
 }
 
 impl KeyRing {
@@ -92,6 +97,31 @@ pub struct Decoded {
     pub diags: Vec<Diag>,
 }
 
+/// Maximum findings reported for one frame.
+pub const MAX_DIAGS: usize = 16;
+
+/// Longest value printed for a single field of a text log entry.
+const MAX_FIELD: usize = 400;
+
+/// Final safety net for text that is about to be printed: removes anything
+/// a terminal would interpret (C0/C1 controls, DEL, line separators) while
+/// leaving ordinary Unicode alone, and bounds the length.
+pub fn printable_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(MAX_FIELD));
+    for (n, c) in s.chars().enumerate() {
+        if n >= MAX_FIELD {
+            out.push('…');
+            break;
+        }
+        if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+            let _ = write!(out, "\\x{:02X}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Render untrusted wire text safely for a terminal or log: control and
 /// non-ASCII characters become `\xNN` escapes.
 pub fn show(s: &str) -> String {
@@ -156,7 +186,8 @@ fn decrypt_content(
     }
     for key in &candidates {
         let attempt = if keys.standard_only {
-            crypto::decrypt_standard(&ct, &key.bytes).map(|pt| (pt, Scheme::Standard))
+            crypto::decrypt_standard(&ct, &key.bytes, keys.binary_pad)
+                .map(|pt| (pt, Scheme::Standard))
         } else {
             crypto::decrypt_auto(&ct, &key.bytes, &keys.iv)
         };
@@ -293,7 +324,11 @@ pub fn decode(
         if !header.eq_ignore_ascii_case(inner) {
             diags.push(Diag::warning(
                 "account-mismatch",
-                format!("header account #{header} differs from data block account #{inner}"),
+                format!(
+                    "header account #{} differs from data block account #{}",
+                    show(header),
+                    show(inner)
+                ),
             ));
         }
     }
@@ -341,6 +376,17 @@ pub fn decode(
             }
             None => {}
         }
+    }
+
+    // A hostile frame can be built to trip a diagnostic per element; keep
+    // the list (and so every log entry) bounded.
+    if diags.len() > MAX_DIAGS {
+        let extra = diags.len() - MAX_DIAGS;
+        diags.truncate(MAX_DIAGS);
+        diags.push(Diag::warning(
+            "diagnostics-truncated",
+            format!("{extra} further finding(s) not shown"),
+        ));
     }
 
     Ok(Decoded {
@@ -425,7 +471,7 @@ impl Decoded {
         if !ev.is_empty() {
             let _ = write!(s, " — {ev}");
         }
-        s
+        printable_line(&s)
     }
 
     /// Multi-line human-readable description, each line prefixed by `indent`.
@@ -433,7 +479,7 @@ impl Decoded {
         let f = &self.frame;
         let mut out = String::new();
         let mut line = |label: &str, value: String| {
-            let _ = writeln!(out, "{indent}{label:<10}: {value}");
+            let _ = writeln!(out, "{indent}{label:<10}: {}", printable_line(&value));
         };
         if verbose {
             line(
@@ -598,7 +644,13 @@ impl Decoded {
             }
         }
         for d in &self.diags {
-            let _ = writeln!(out, "{indent}! {}: {} [{}]", d.severity, d.message, d.code);
+            let _ = writeln!(
+                out,
+                "{indent}! {}: {} [{}]",
+                d.severity,
+                printable_line(&d.message),
+                d.code
+            );
         }
         out
     }
@@ -1132,6 +1184,29 @@ mod tests {
                 assert!(parsed.crc_ok && parsed.len_ok);
             }
         }
+    }
+
+    #[test]
+    fn hostile_account_cannot_inject_terminal_escapes_into_text_output() {
+        let middle = b"\"SIA-DCS\"0001L0#12\x1bc\x1b]0;pwned\x07\x9b31mFAKE[#99|NBA1]";
+        let f = wrap(middle, Corrupt::None);
+        let d = decode(body(&f), &KeyRing::default(), None, Window::default()).unwrap();
+        assert!(d.diags.iter().any(|x| x.code == "account-mismatch"));
+        let text = format!("{}\n{}", d.headline(), d.render_text("  ", true));
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "control characters reached the log: {text:?}"
+        );
+        assert!(!d.to_json().chars().any(|c| c.is_control()));
+    }
+
+    #[test]
+    fn diagnostics_per_frame_are_bounded() {
+        let middle = format!("\"SIA-DCS\"0001L0#1234[#1234|N{}]", "/a".repeat(1500));
+        let f = wrap(middle.as_bytes(), Corrupt::None);
+        let d = decode(body(&f), &KeyRing::default(), None, Window::default()).unwrap();
+        assert_eq!(d.diags.len(), MAX_DIAGS + 1);
+        assert!(d.render_text("", true).len() < 8_000);
     }
 
     #[test]
