@@ -7,6 +7,7 @@ One small binary that can:
 - **receive** — listen on TCP and UDP, explain every message in plain language, and answer `ACK`/`NAK`/`DUH` the way you choose
 - **send** — act as a panel: send events and heartbeats to any receiver and check its reply
 - **decode** — explain a frame you paste from a log or a packet capture
+- **console** — an interactive terminal UI: you play the panel, and see what the monitoring station decodes, how it answers, and what anyone on the wire can read
 - **proxy** — sit between your panel and its real receiver and show both sides of the conversation
 - **replay** — re-send captured traffic
 - **look up** SIA and Contact ID event codes
@@ -157,6 +158,23 @@ sia-dc09-dev-receiver decode '5715002F"ADM-CID"0247R4F39L4F39#4F39[#4F39|3401 01
 ```
 
 Frames can be given as text (with or without the LF/CR delimiters), as hex starting at the LF (`0A…0D`, e.g. copied from Wireshark), or as lines of a `--capture` file; with no arguments they are read from stdin. Add `--key` for encrypted frames and `--json` for machine-readable output. The exit status is `2` if any frame has errors.
+
+## Console
+
+```sh
+sia-dc09-dev-receiver console --key ascii:0123456789abcdef
+```
+
+A full-screen terminal UI where you are the alarm panel. Without a target it starts its own monitoring station on loopback; give `HOST:PORT` to report to a real receiver instead.
+
+- **Panel keypad** — burglary, fire, panic, medical, duress, tamper, arm/disarm, AC loss/restore, low battery, restores, test report and heartbeat, in SIA or Contact ID format (`m`). Hotkeys `1`–`0` and `n` send at once; `c` sends any event data you type.
+- **Alarm queue** — every message as the station operator would see it: category (alarm, trouble, restore, open/close, test, supervision), account, event, zone, area, and whether it was delivered (`ACK`, refused, timed out).
+- **Inspect** (`v`) — *Operator*: the station's full decode and findings, what the standard says it should answer and what it did answer. *Wire*: both frames, colour-coded field by field, with a hex dump. *Eavesdropper*: what someone without the key reads off the wire. *Station log*: the built-in station's own log.
+- **Things to break** — `e` turns encryption on or off, `t` switches TCP/UDP, `f` cycles faults (bad CRC, bad length, clock an hour off, clock ahead, no timestamp), `r` changes how the built-in station answers (`AUTO`, `ACK`, `NAK`, `DUH`, `SILENT`, `FLAKY`), and `h` sends automatic heartbeats.
+
+Options: `--udp`, `-a/--account`, `--prefix`, `--receiver`, `-r/--reply` (built-in station), `--heartbeat SECS`, `--cid`, `--timeout`, and the usual key options.
+
+The console is a default cargo feature. Build without it (`--no-default-features`) for the smallest binary.
 
 ## Proxy
 

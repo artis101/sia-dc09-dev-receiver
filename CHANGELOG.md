@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `console`: an interactive terminal UI. You play the alarm panel, and see what the monitoring station decodes, how it answers, and what an eavesdropper reads. It includes a built-in station with switchable reply modes, fault injection, and SIA and Contact ID formats. It is the default `console` cargo feature and pulls in `ratatui` and `crossterm`; build with `--no-default-features` to leave it out.
+
 ## 0.2.1 — 2026-12-01
 
 Fixes from an independent security review of 0.2.0. Nothing here affects 0.1.x, which had none of these features.

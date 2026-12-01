@@ -1,3 +1,6 @@
+#[cfg(feature = "console")]
+mod console;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sia_dc09::client::{Client, check_reply};
 use sia_dc09::crypto::{self, Key};
@@ -54,6 +57,10 @@ enum Cmd {
     Replay(ReplayArgs),
     /// Look up SIA and Contact ID event codes
     Codes(CodesArgs),
+    /// Interactive console: play the alarm panel and see what the
+    /// monitoring station (and anyone on the wire) sees
+    #[cfg(feature = "console")]
+    Console(ConsoleArgs),
 }
 
 #[derive(Args, Clone)]
@@ -425,6 +432,85 @@ struct ReplayArgs {
 struct CodesArgs {
     /// Code (e.g. BA or 130) or text to search for; lists everything if omitted
     query: Option<String>,
+}
+
+#[cfg(feature = "console")]
+#[derive(Args, Clone)]
+struct ConsoleArgs {
+    /// Receiver to report to; omit to start a built-in station on loopback
+    #[arg(value_name = "HOST:PORT")]
+    target: Option<String>,
+
+    /// Use UDP instead of TCP (toggle with t)
+    #[arg(short, long)]
+    udp: bool,
+
+    /// Account number (3-16 hex digits)
+    #[arg(short, long, default_value = "1234")]
+    account: String,
+
+    /// Account prefix (hex digits after L)
+    #[arg(long, default_value = "0")]
+    prefix: String,
+
+    /// Receiver number (hex digits after R; omitted by default)
+    #[arg(long)]
+    receiver: Option<String>,
+
+    /// Built-in station's answer: AUTO, ACK, NAK, DUH, SILENT or FLAKY
+    /// (cycle with r)
+    #[arg(short, long, default_value = "AUTO")]
+    reply: String,
+
+    /// Send a NULL heartbeat every SECS seconds (toggle with h)
+    #[arg(long, value_name = "SECS")]
+    heartbeat: Option<u64>,
+
+    /// Start in Contact ID (ADM-CID) format instead of SIA (toggle with m)
+    #[arg(long)]
+    cid: bool,
+
+    /// Seconds to wait for a reply
+    #[arg(long, default_value_t = 5.0, value_name = "SECS")]
+    timeout: f64,
+
+    #[command(flatten)]
+    keys: KeyArgs,
+}
+
+#[cfg(feature = "console")]
+fn console_cmd(args: ConsoleArgs) -> Res<ExitCode> {
+    let hex = |what: &str, s: &str, max: usize| -> Res<()> {
+        if s.is_empty() || s.len() > max || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Err(format!("{what} must be 1-{max} hex digits"))
+        } else {
+            Ok(())
+        }
+    };
+    hex("--account", &args.account, 16)?;
+    if args.account.len() < 3 {
+        return Err("--account must be 3-16 hex digits".into());
+    }
+    hex("--prefix", &args.prefix, 6)?;
+    if let Some(r) = &args.receiver {
+        hex("--receiver", r, 6)?;
+    }
+    if args.heartbeat == Some(0) {
+        return Err("--heartbeat must be at least 1 second".into());
+    }
+    console::run(console::Settings {
+        target: args.target,
+        udp: args.udp,
+        account: args.account,
+        prefix: args.prefix,
+        receiver: args.receiver,
+        keys: args.keys.ring()?,
+        timeout: secs(args.timeout, "--timeout")?,
+        station_mode: args.reply,
+        heartbeat: args.heartbeat.map(Duration::from_secs),
+        cid: args.cid,
+    })?;
+    Ok(ExitCode::SUCCESS)
 }
 
 type Res<T> = Result<T, String>;
@@ -1243,6 +1329,8 @@ fn main() -> ExitCode {
         Some(Cmd::Proxy(a)) => proxy(a),
         Some(Cmd::Replay(a)) => replay(a),
         Some(Cmd::Codes(a)) => codes_cmd(a),
+        #[cfg(feature = "console")]
+        Some(Cmd::Console(a)) => console_cmd(a),
     };
     match result {
         Ok(code) => code,
