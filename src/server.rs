@@ -111,6 +111,28 @@ pub struct Config {
     pub supervision: Option<Duration>,
     /// Program run for every accepted message.
     pub exec: Option<PathBuf>,
+    /// Called for every frame handled, with what was received and answered.
+    pub observer: Option<Observer>,
+}
+
+/// Callback receiving every frame the receiver handles.
+pub type Observer = Arc<dyn Fn(Observed) + Send + Sync>;
+
+/// One frame as handled by the receiver, for an [`Observer`].
+#[derive(Debug, Clone)]
+pub struct Observed {
+    /// When it arrived (Unix seconds).
+    pub at: i64,
+    pub transport: String,
+    pub peer: String,
+    /// The frame including LF and CR.
+    pub frame: Vec<u8>,
+    /// The reply as sent (including LF and CR), if any.
+    pub reply: Option<Vec<u8>>,
+    pub accepted: bool,
+    pub duplicate: bool,
+    /// Policy decisions, withheld replies and similar remarks.
+    pub notes: Vec<String>,
 }
 
 impl Default for Config {
@@ -126,6 +148,7 @@ impl Default for Config {
             allow: Vec::new(),
             supervision: None,
             exec: None,
+            observer: None,
         }
     }
 }
@@ -204,6 +227,9 @@ pub struct Receiver {
     replies: AtomicU64,
     hook_tx: Option<SyncSender<HookJob>>,
     reject_log: Throttle,
+    /// Reply mode and faults in effect; start as `cfg.reply` / `cfg.faults`
+    /// and can be changed while connections are open.
+    live: Mutex<(ReplyMode, Faults)>,
 }
 
 /// One queued `--exec` invocation.
@@ -330,6 +356,7 @@ impl Receiver {
             }
         }
         Receiver {
+            live: Mutex::new((cfg.reply, cfg.faults)),
             cfg,
             out,
             state: Mutex::new(state),
@@ -338,6 +365,26 @@ impl Receiver {
             hook_tx,
             reject_log: Throttle::default(),
         }
+    }
+
+    /// Reply mode currently in effect.
+    pub fn reply_mode(&self) -> ReplyMode {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Change the reply mode, including for connections already open.
+    pub fn set_reply_mode(&self, mode: ReplyMode) {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).0 = mode;
+    }
+
+    /// Fault injection currently in effect.
+    pub fn faults(&self) -> Faults {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+
+    /// Change fault injection, including for connections already open.
+    pub fn set_faults(&self, faults: Faults) {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).1 = faults;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -545,9 +592,11 @@ impl Receiver {
             notes.push("duplicate of a frame received in the last 2 minutes (sender retransmission, or a replay)".into());
         }
 
+        let reply_mode = self.reply_mode();
+        let faults = self.faults();
         let (kind, accepted, key) = match &decoded {
             Err(_) => {
-                let kind = match self.cfg.reply {
+                let kind = match reply_mode {
                     ReplyMode::Fixed(_) if !datagram => Some(ReplyKind::Duh),
                     _ => None,
                 };
@@ -564,7 +613,7 @@ impl Receiver {
                     notes.push(format!("POLICY: {v}"));
                 }
                 let intact = d.frame.crc_ok && d.frame.len_ok;
-                let kind = match self.cfg.reply {
+                let kind = match reply_mode {
                     ReplyMode::Auto => standard,
                     ReplyMode::Silent => None,
                     ReplyMode::Fixed(_) if !intact => (!datagram).then_some(ReplyKind::Duh),
@@ -593,7 +642,6 @@ impl Receiver {
         let mut withheld = false;
         let reply = kind.and_then(|kind| {
             let n = self.replies.fetch_add(1, Ordering::SeqCst) + 1;
-            let faults = &self.cfg.faults;
             if faults.drop_every > 0 && n % faults.drop_every == 0 {
                 withheld = true;
                 return None;
@@ -642,6 +690,18 @@ impl Receiver {
             if let Ok(d) = &decoded {
                 self.run_hook(d, peer);
             }
+        }
+        if let Some(observer) = &self.cfg.observer {
+            observer(Observed {
+                at: now.to_unix(),
+                transport: transport.to_string(),
+                peer: peer.to_string(),
+                frame: wire.clone(),
+                reply: reply.clone(),
+                accepted,
+                duplicate,
+                notes: notes.clone(),
+            });
         }
         if let (Some(reply), Some(_)) = (&reply, loggable) {
             self.out.capture(Dir::Tx, transport, peer, reply);
@@ -843,8 +903,9 @@ impl Receiver {
         reply: &[u8],
         mut write: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        if !self.cfg.faults.delay.is_zero() {
-            std::thread::sleep(self.cfg.faults.delay);
+        let delay = self.faults().delay;
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
         }
         write(reply)
     }

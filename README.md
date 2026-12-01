@@ -7,6 +7,7 @@ One small binary that can:
 - **receive** — listen on TCP and UDP, explain every message in plain language, and answer `ACK`/`NAK`/`DUH` the way you choose
 - **send** — act as a panel: send events and heartbeats to any receiver and check its reply
 - **decode** — explain a frame you paste from a log or a packet capture
+- **console** — an interactive terminal UI: you play the panel, and see what the monitoring station decodes, how it answers, and what anyone on the wire can read
 - **proxy** — sit between your panel and its real receiver and show both sides of the conversation
 - **replay** — re-send captured traffic
 - **look up** SIA and Contact ID event codes
@@ -157,6 +158,42 @@ sia-dc09-dev-receiver decode '5715002F"ADM-CID"0247R4F39L4F39#4F39[#4F39|3401 01
 ```
 
 Frames can be given as text (with or without the LF/CR delimiters), as hex starting at the LF (`0A…0D`, e.g. copied from Wireshark), or as lines of a `--capture` file; with no arguments they are read from stdin. Add `--key` for encrypted frames and `--json` for machine-readable output. The exit status is `2` if any frame has errors.
+
+## Console
+
+```sh
+sia-dc09-dev-receiver console --key ascii:0123456789abcdef
+```
+
+A full-screen terminal UI where you are the alarm panel. Without a target it starts its own monitoring station on loopback; give `HOST:PORT` to report to a real receiver instead.
+
+- **Panel keypad** — burglary, fire, panic, medical, duress, tamper, arm/disarm, AC loss/restore, low battery, restores, test report and heartbeat, in SIA or Contact ID format (`m`). Hotkeys `1`–`0` and `n` send at once; `c` sends any event data you type.
+- **Alarm queue** — every message as the station operator would see it: category (alarm, trouble, restore, open/close, test, supervision), account, event, zone, area, and whether it was delivered (`ACK`, refused, timed out).
+- **Inspect** (`v`) — *Operator*: the station's full decode and findings, what the standard says it should answer and what it did answer. *Wire*: both frames, colour-coded field by field, with a hex dump. *Eavesdropper*: what someone without the key reads off the wire. *Station log*: the built-in station's own log.
+- **Things to break** — `e` turns encryption on or off, `t` switches TCP/UDP, `f` cycles faults (bad CRC, bad length, clock an hour off, clock ahead, no timestamp), `r` changes how the built-in station answers (`AUTO`, `ACK`, `NAK`, `DUH`, `SILENT`, `FLAKY`), and `h` sends automatic heartbeats.
+
+### Station mode: see what the security company sees
+
+```sh
+sia-dc09-dev-receiver console --listen 1111 --key-file keys.txt
+```
+
+Point a real panel or alarm platform at this machine's address, port 1111 (TCP or UDP). The console becomes the monitoring station:
+- **Alarm queue:** every incoming message as an operator would see it, with the answer sent back.
+- **Reporting panels:** one entry per account, with its source address, latest event and last heartbeat.
+- **Inspect:** the Operator, Wire and Eavesdropper views for the panel's own frames.
+- **Things to break:** `r` changes the station's answer (AUTO, ACK, NAK, DUH, SILENT, FLAKY) and `f` injects reply faults (late reply, bad CRC, bad length), both taking effect on open connections. Use them to watch how the panel retries.
+
+ADM-CID is shown the way station software presents Contact ID:
+- **Qualifiers:** `E130 Burglary alarm`; `R130 … — restored`; `R401 … — CLOSING (armed)` and `E401 … — OPENING (disarmed)` for open/close; `P602 … — still present` for qualifier 6.
+- **Zone or user:** the third field is labelled as a zone or a user number depending on the event code.
+- **Layouts:** compact (`113001005`) and `18`-prefixed (`18 1130 01 005`) data is decoded too, and flagged, because many receivers only accept the spaced DC-09 form.
+
+The station accepts messages from anyone who can reach the port; use it on a network you trust.
+
+Options: `-l/--listen`, `--udp`, `-a/--account`, `--prefix`, `--receiver`, `-r/--reply` (built-in station), `--heartbeat SECS`, `--cid`, `--timeout`, and the usual key options.
+
+The console is a default cargo feature. Build without it (`--no-default-features`) for the smallest binary.
 
 ## Proxy
 

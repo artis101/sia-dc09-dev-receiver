@@ -24,6 +24,14 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
+# Interactive console (`console` subcommand). Disable with
+# --no-default-features for the smallest device builds.
+ratatui = { version = "0.29", optional = true, default-features = false, features = ["crossterm"] }
+crossterm = { version = "0.28", optional = true }
+
+[features]
+default = ["console"]
+console = ["dep:ratatui", "dep:crossterm"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
