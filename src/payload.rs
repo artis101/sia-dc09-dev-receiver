@@ -30,9 +30,103 @@ pub struct CidPayload {
     pub event: String,
     /// Group / partition number.
     pub group: String,
-    /// Zone or user number.
+    /// Zone or user number (see [`CidPayload::address_is_user`]).
     pub zone: String,
     pub description: Option<&'static str>,
+    /// How the digits were laid out in the data block.
+    pub layout: CidLayout,
+}
+
+/// Layouts of the Contact ID digits seen in DC-09 traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CidLayout {
+    /// `QEEE GG ZZZ` — the DC-09 form.
+    Spaced,
+    /// `QEEEGGZZZ` without spaces.
+    Compact,
+    /// Preceded by the DC-05 message type `18` (or `98`).
+    Prefixed,
+}
+
+impl CidLayout {
+    pub fn name(self) -> &'static str {
+        match self {
+            CidLayout::Spaced => "spaced",
+            CidLayout::Compact => "compact",
+            CidLayout::Prefixed => "18-prefixed",
+        }
+    }
+}
+
+fn in_ranges(code: u16, ranges: &[(u16, u16)]) -> bool {
+    ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&code))
+}
+
+impl CidPayload {
+    fn code(&self) -> Option<u16> {
+        self.event.parse().ok()
+    }
+
+    /// Opening/closing events, where qualifier 1 means opening (disarm) and
+    /// 3 means closing (arm) rather than event / restore.
+    pub fn is_open_close(&self) -> bool {
+        self.code()
+            .is_some_and(|c| in_ranges(c, &[(400, 409), (441, 442), (450, 459)]))
+    }
+
+    /// Does the third field carry a user number rather than a zone?
+    pub fn address_is_user(&self) -> bool {
+        self.code().is_some_and(|c| {
+            in_ranges(
+                c,
+                &[
+                    (121, 121),
+                    (313, 313),
+                    (400, 409),
+                    (411, 416),
+                    (421, 422),
+                    (441, 442),
+                    (450, 459),
+                    (462, 464),
+                    (466, 466),
+                    (574, 574),
+                    (604, 604),
+                    (607, 607),
+                    (625, 625),
+                ],
+            )
+        })
+    }
+
+    /// `E` (new event), `R` (restore) or `P` (previously reported, still
+    /// present), the letters station software shows for qualifiers 1, 3, 6.
+    pub fn qualifier_letter(&self) -> char {
+        match self.qualifier {
+            '1' => 'E',
+            '3' => 'R',
+            '6' => 'P',
+            other => other,
+        }
+    }
+
+    /// What the operator reads: `E130 Burglary alarm`,
+    /// `R130 Burglary alarm — restored`, `R401 Open/close by user — CLOSING (armed)`.
+    pub fn summary(&self) -> String {
+        let desc = self.description.unwrap_or("(unknown code)");
+        let state = match (self.qualifier, self.is_open_close()) {
+            ('1', true) => " — OPENING (disarmed)",
+            ('3', true) => " — CLOSING (armed)",
+            ('3', false) => " — restored",
+            ('6', _) => " — still present (status)",
+            ('1', false) => "",
+            _ => " — non-standard qualifier",
+        };
+        format!(
+            "{}{} {desc}{state}",
+            self.qualifier_letter(),
+            crate::decode::show(&self.event)
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,18 +255,50 @@ fn parse_sia(s: &str, diags: &mut Vec<Diag>) -> SiaPayload {
 }
 
 fn parse_cid(s: &str, diags: &mut Vec<Diag>) -> Option<CidPayload> {
-    let digits = |t: &str, n: usize| t.len() == n && t.bytes().all(|b| b.is_ascii_hexdigit());
-    let mut parts = s.split_whitespace();
-    let (qe, group, zone) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() || !digits(qe, 4) || !digits(group, 2) || !digits(zone, 3) {
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let joined: String = tokens.concat();
+    if !joined.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let qualifier = qe.chars().next()?;
-    let event = &qe[1..];
+    let sizes: Vec<usize> = tokens.iter().map(|t| t.len()).collect();
+    let prefixed = joined.len() == 11 && (joined.starts_with("18") || joined.starts_with("98"));
+    let (layout, digits) = match sizes.as_slice() {
+        [4, 2, 3] => (CidLayout::Spaced, joined.as_str()),
+        [2, 4, 2, 3] | [6, 2, 3] | [11] if prefixed => (CidLayout::Prefixed, &joined[2..]),
+        [9] => (CidLayout::Compact, joined.as_str()),
+        _ => return None,
+    };
+    if layout == CidLayout::Spaced && tokens.join(" ") != s {
+        diags.push(Diag::warning(
+            "cid-spacing",
+            format!("Contact ID data {s:?} is not separated by single spaces ('QEEE GG ZZZ')"),
+        ));
+    }
+    if layout != CidLayout::Spaced {
+        diags.push(Diag::warning(
+            "cid-layout",
+            format!(
+                "Contact ID data {s:?} is in {} layout; DC-09 specifies 'QEEE GG ZZZ' and some receivers will refuse it",
+                layout.name()
+            ),
+        ));
+    }
+    let (qualifier, event, group, zone) = (
+        digits[..1].chars().next()?,
+        &digits[1..4],
+        &digits[4..6],
+        &digits[6..9],
+    );
     if codes::cid_qualifier(qualifier).is_none() {
         diags.push(Diag::warning(
             "cid-qualifier",
             format!("Contact ID qualifier {qualifier:?} is not 1, 3 or 6"),
+        ));
+    }
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        diags.push(Diag::warning(
+            "cid-hex-digit",
+            "Contact ID event, group or zone contains hex letters; receivers expect decimal digits",
         ));
     }
     let description = codes::cid_code(event);
@@ -188,6 +314,7 @@ fn parse_cid(s: &str, diags: &mut Vec<Diag>) -> Option<CidPayload> {
         group: group.to_string(),
         zone: zone.to_string(),
         description,
+        layout,
     })
 }
 
@@ -201,6 +328,12 @@ pub fn parse_payload(id: &str, body: &str, diags: &mut Vec<Diag>) -> Payload {
         },
         None => (None, body.strip_prefix('|').unwrap_or(body)),
     };
+    if id == "ADM-CID" && account.as_deref().is_some_and(|a| a.contains(' ')) {
+        diags.push(Diag::warning(
+            "account-separator",
+            "the data block account is not followed by '|' (expected '#acct|QEEE GG ZZZ')",
+        ));
+    }
     let event = if rest.is_empty() {
         Event::Empty
     } else {
@@ -344,6 +477,55 @@ mod tests {
         );
         assert_eq!(c.description, Some("Fire alarm"));
         assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn cid_layouts() {
+        for (body, layout) in [
+            ("#1234|1130 01 005", CidLayout::Spaced),
+            ("#1234|113001005", CidLayout::Compact),
+            ("#1234|18 1130 01 005", CidLayout::Prefixed),
+            ("#1234|18113001005", CidLayout::Prefixed),
+        ] {
+            let mut diags = Vec::new();
+            let p = parse_payload("ADM-CID", body, &mut diags);
+            let Event::Cid(c) = p.event else {
+                panic!("{body}")
+            };
+            assert_eq!(c.layout, layout, "{body}");
+            assert_eq!(
+                (c.event.as_str(), c.group.as_str(), c.zone.as_str()),
+                ("130", "01", "005")
+            );
+            assert_eq!(
+                diags.iter().any(|d| d.code == "cid-layout"),
+                layout != CidLayout::Spaced,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn cid_summary() {
+        let cid = |body: &str| {
+            let mut diags = Vec::new();
+            match parse_payload("ADM-CID", body, &mut diags).event {
+                Event::Cid(c) => c,
+                _ => panic!("{body}"),
+            }
+        };
+        assert_eq!(cid("#1|1130 01 005").summary(), "E130 Burglary alarm");
+        assert!(cid("#1|3130 01 005").summary().ends_with("restored"));
+        assert!(cid("#1|3401 01 005").summary().contains("CLOSING (armed)"));
+        assert!(
+            cid("#1|1401 01 005")
+                .summary()
+                .contains("OPENING (disarmed)")
+        );
+        assert!(cid("#1|6602 00 000").summary().starts_with("P602"));
+        assert!(cid("#1|1401 01 005").address_is_user());
+        assert!(cid("#1|1121 01 005").address_is_user());
+        assert!(!cid("#1|1130 01 005").address_is_user());
     }
 
     #[test]

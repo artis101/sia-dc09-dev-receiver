@@ -63,6 +63,8 @@ pub fn category_color(c: Category) -> Color {
         Category::Restore => GREEN,
         Category::OpenClose => CYAN,
         Category::Test => BLUE,
+        Category::Status => BLUE,
+        Category::Info => DIM,
         Category::Supervision => DIM,
         Category::Unknown => MAGENTA,
     }
@@ -75,6 +77,8 @@ fn category_glyph(c: Category) -> &'static str {
         Category::Restore => "●",
         Category::OpenClose => "◐",
         Category::Test => "◇",
+        Category::Status => "◌",
+        Category::Info => "i",
         Category::Supervision => "♥",
         Category::Unknown => "?",
     }
@@ -93,7 +97,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_header(f, app, header);
     let [left, right] =
         Layout::horizontal([Constraint::Length(34), Constraint::Min(40)]).areas(body);
-    draw_keypad(f, app, left);
+    if app.listening {
+        draw_sources(f, app, left);
+    } else {
+        draw_keypad(f, app, left);
+    }
     let [queue, detail] =
         Layout::vertical([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(right);
     draw_queue(f, app, queue);
@@ -156,10 +164,21 @@ fn recent(t: Option<std::time::Instant>, within: Duration) -> bool {
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let now = Timestamp::now().to_string();
     let mut top = vec![Span::styled(" ▓▒░ ", fg(MAGENTA))];
-    top.extend(gradient("SIA//DC-09 PANEL CONSOLE", app.tick / 2));
+    top.extend(gradient(
+        if app.listening {
+            "SIA//DC-09 STATION CONSOLE"
+        } else {
+            "SIA//DC-09 PANEL CONSOLE"
+        },
+        app.tick / 2,
+    ));
     top.push(Span::styled(" ░▒▓", fg(CYAN)));
     top.push(Span::styled(
-        "  you are the panel · the station is watching",
+        if app.listening {
+            "  you are the monitoring station · the panel reports in"
+        } else {
+            "  you are the panel · the station is watching"
+        },
         fg(DIM),
     ));
     let up = app.started.elapsed().as_secs();
@@ -171,6 +190,68 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         up % 60
     );
 
+    if app.listening {
+        let mut pills = vec![
+            Span::raw(" "),
+            led(recent(app.last_rx, Duration::from_millis(400)), MAGENTA),
+            Span::styled("RX ", fg(DIM)),
+            led(recent(app.last_tx, Duration::from_millis(400)), GREEN),
+            Span::styled("TX  ", fg(DIM)),
+        ];
+        pills.extend(pill("LISTEN", format!("tcp+udp {}", app.target), CYAN));
+        let keys = app.keys.keys.len() + app.keys.accounts.len();
+        pills.extend(if keys > 0 {
+            pill("KEYS", format!("{keys} loaded ⚿"), GREEN)
+        } else {
+            pill("KEYS", "none — clear text only".into(), AMBER)
+        });
+        if let Some(m) = app.station_mode() {
+            pills.extend(pill(
+                "REPLY",
+                m.label().into(),
+                if m == super::StationMode::Auto || m == super::StationMode::Ack {
+                    GREEN
+                } else {
+                    RED
+                },
+            ));
+        }
+        if let Some(fault) = app.station_fault() {
+            pills.extend(pill(
+                "FAULT",
+                fault.label().into(),
+                if fault == super::StationFault::None {
+                    DIM
+                } else {
+                    RED
+                },
+            ));
+        }
+        if let Some(ip) = app.lan_ip {
+            pills.extend(pill(
+                "POINT PANEL AT",
+                format!("{ip}:{}", app.listen_port()),
+                MAGENTA,
+            ));
+        }
+        let [l, r] =
+            Layout::horizontal([Constraint::Min(10), Constraint::Length(clock.len() as u16)])
+                .areas(Rect { height: 1, ..area });
+        f.render_widget(Paragraph::new(Line::from(top)), l);
+        f.render_widget(
+            Paragraph::new(Span::styled(clock, fg(DIM))).alignment(Alignment::Right),
+            r,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(pills)),
+            Rect {
+                y: area.y + 1,
+                height: 1,
+                ..area
+            },
+        );
+        return;
+    }
     let crypto = match (&app.key, app.encrypt) {
         (Some(k), true) => (format!("AES-{} ⚿", k.bits()), GREEN),
         (Some(_), false) => ("PLAIN (key off)".to_string(), RED),
@@ -237,7 +318,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_keypad(f: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::Keypad;
-    let [pad, params] = Layout::vertical([Constraint::Min(6), Constraint::Length(8)]).areas(area);
+    let [pad, params] = Layout::vertical([
+        Constraint::Length(PRESETS.len() as u16 + 2),
+        Constraint::Min(8),
+    ])
+    .areas(area);
     let items: Vec<ListItem> = PRESETS
         .iter()
         .enumerate()
@@ -338,7 +423,141 @@ fn delivery(app: &App, e: &Entry) -> (String, Style) {
         Status::Reply { .. } => (format!("✖ {}", e.status.token()), bold(RED)),
         Status::NoReply => ("⌛ TIMEOUT".into(), bold(AMBER)),
         Status::Failed(_) => ("✖ LINK".into(), bold(RED)),
+        Status::Silent => ("· silent".into(), bold(AMBER)),
     }
+}
+
+/// Station mode: one line per account the panel reported for.
+fn draw_sources(f: &mut Frame, app: &App, area: Rect) {
+    struct Source {
+        account: String,
+        peer: String,
+        count: usize,
+        last: std::time::Instant,
+        last_event: (Category, String),
+        heartbeat: Option<std::time::Instant>,
+    }
+    let mut sources: Vec<Source> = Vec::new();
+    for e in &app.entries {
+        let (acct, event, _, _) = summarize(e);
+        let peer = e.peer.clone().unwrap_or_default();
+        match sources.iter_mut().find(|s| s.account == acct) {
+            Some(s) => {
+                s.count += 1;
+                if e.category == Category::Supervision && s.heartbeat.is_none() {
+                    s.heartbeat = Some(e.sent_at);
+                }
+            }
+            None => sources.push(Source {
+                account: acct,
+                peer,
+                count: 1,
+                last: e.sent_at,
+                last_event: (e.category, event),
+                heartbeat: (e.category == Category::Supervision).then_some(e.sent_at),
+            }),
+        }
+    }
+    let ago = |t: std::time::Instant| {
+        let s = t.elapsed().as_secs();
+        if s < 60 {
+            format!("{s}s ago")
+        } else if s < 3600 {
+            format!("{}m ago", s / 60)
+        } else {
+            format!("{}h ago", s / 3600)
+        }
+    };
+    let [list, ctl] = Layout::vertical([Constraint::Min(6), Constraint::Length(9)]).areas(area);
+    let mut lines = Vec::new();
+    if sources.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" waiting for the panel…", fg(DIM)));
+        lines.push(Line::raw(""));
+        let spin = SPINNER[(app.tick as usize) % SPINNER.len()];
+        lines.push(Line::styled(format!(" {spin} listening"), fg(CYAN)));
+    }
+    let width = area.width.saturating_sub(4) as usize;
+    let clip = |s: String| -> String {
+        if s.chars().count() > width {
+            let mut c: String = s.chars().take(width.saturating_sub(1)).collect();
+            c.push('…');
+            c
+        } else {
+            s
+        }
+    };
+    for src in &sources {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {}", src.account), bold(AMBER)),
+            Span::styled(format!("  {} msg", src.count), fg(DIM)),
+        ]));
+        lines.push(Line::styled(
+            clip(format!("  {}", printable_line(&src.peer))),
+            fg(FAINT),
+        ));
+        let (cat, ev) = &src.last_event;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {} ", category_glyph(*cat)),
+                bold(category_color(*cat)),
+            ),
+            Span::styled(clip(printable_line(ev)), fg(TEXT)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(format!("  last {}", ago(src.last)), fg(DIM)),
+            Span::styled(
+                src.heartbeat
+                    .map_or("  ♥ none yet".into(), |h| format!("  ♥ {}", ago(h))),
+                fg(if src.heartbeat.is_some() {
+                    GREEN
+                } else {
+                    FAINT
+                }),
+            ),
+        ]));
+        lines.push(Line::raw(""));
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(panel("REPORTING PANELS", MAGENTA, false)),
+        list,
+    );
+
+    let row = |k: &str, v: String, c: Color| {
+        Line::from(vec![
+            Span::styled(format!(" {k:<8}"), fg(DIM)),
+            Span::styled(clip(v), bold(c)),
+        ])
+    };
+    let mode = app.station_mode().map_or("-", |m| m.label());
+    let fault = app.station_fault().map_or("-", |f| f.label());
+    let keys = app.keys.keys.len() + app.keys.accounts.len();
+    let ctl_lines = vec![
+        row("listen", app.target.clone(), CYAN),
+        row("reply", format!("{mode}   [r]"), GREEN),
+        row("fault", format!("{fault}   [f]"), AMBER),
+        row(
+            "keys",
+            if keys > 0 {
+                format!("{keys} loaded")
+            } else {
+                "none".into()
+            },
+            if keys > 0 { GREEN } else { AMBER },
+        ),
+        row(
+            "panel →",
+            app.lan_ip.map_or("this machine's IP".into(), |ip| {
+                format!("{ip}:{}", app.listen_port())
+            }),
+            MAGENTA,
+        ),
+        Line::styled(" AUTO = real-station rules", fg(FAINT)),
+    ];
+    f.render_widget(
+        Paragraph::new(ctl_lines).block(panel("STATION", CYAN, false)),
+        ctl,
+    );
 }
 
 /// Columns for the operator's alarm queue.
@@ -360,29 +579,35 @@ fn summarize(e: &Entry) -> (String, String, String, String) {
                 .find(|(m, _)| m == "ri")
                 .map_or("-".into(), |(_, v)| show(v));
             match sia.events.first() {
-                Some(ev) => (
-                    acct,
-                    format!(
+                Some(ev) => {
+                    let mut text = format!(
                         "{} {}",
                         show(&ev.code),
                         ev.description.unwrap_or("(unknown code)")
-                    ),
-                    show(&ev.address),
-                    area,
-                ),
+                    );
+                    if sia.events.len() > 1 {
+                        text.push_str(&format!(" (+{} more)", sia.events.len() - 1));
+                    }
+                    for t in &sia.text {
+                        text.push_str(&format!(" “{}”", show(t)));
+                    }
+                    (acct, text, show(&ev.address), area)
+                }
                 None => (acct, "(no event)".into(), "-".into(), area),
             }
         }
         Some(Event::Cid(cid)) => (
             acct,
-            format!(
-                "{}{} {}",
-                cid.qualifier,
-                show(&cid.event),
-                cid.description.unwrap_or("(unknown code)")
-            ),
-            show(&cid.zone),
-            show(&cid.group),
+            cid.summary(),
+            match cid.zone.as_str() {
+                "000" => "-".into(),
+                z if cid.address_is_user() => format!("U{}", show(z)),
+                z => show(z),
+            },
+            match cid.group.as_str() {
+                "00" => "-".into(),
+                g => show(g),
+            },
         ),
         Some(Event::Empty) if d.frame.id == "NULL" => (
             acct,
@@ -399,26 +624,61 @@ fn summarize(e: &Entry) -> (String, String, String, String) {
 
 fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::Queue;
-    let title = format!("MONITORING STATION · ALARM QUEUE  [{}]", app.entries.len());
+    let title = format!(
+        "{} · ALARM QUEUE  [{}]",
+        if app.listening {
+            "INCOMING"
+        } else {
+            "MONITORING STATION"
+        },
+        app.entries.len()
+    );
     let block = panel(&title, CYAN, focused);
     if app.entries.is_empty() {
-        let msg = Text::from(vec![
-            Line::raw(""),
-            Line::from(Span::styled(
-                "  no traffic yet — press 1 to trip zone 001, n for a heartbeat",
-                fg(DIM),
-            )),
-            Line::from(Span::styled(
-                "  every message you send lands here as the operator sees it",
-                fg(FAINT),
-            )),
-        ]);
+        let msg = if app.listening {
+            Text::from(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    format!(
+                        "  waiting for the panel — point it at {}:{} (TCP or UDP)",
+                        app.lan_ip
+                            .map_or("this machine".into(), |ip| ip.to_string()),
+                        app.listen_port()
+                    ),
+                    fg(DIM),
+                )),
+                Line::from(Span::styled(
+                    "  every message it sends lands here as the security company's operator sees it",
+                    fg(FAINT),
+                )),
+            ])
+        } else {
+            Text::from(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "  no traffic yet — press 1 to trip zone 001, n for a heartbeat",
+                    fg(DIM),
+                )),
+                Line::from(Span::styled(
+                    "  every message you send lands here as the operator sees it",
+                    fg(FAINT),
+                )),
+            ])
+        };
         f.render_widget(Paragraph::new(msg).block(block), area);
         return;
     }
     let header = Row::new(
         [
-            "TIME", "", "TYPE", "ACCOUNT", "EVENT", "ZONE", "AREA", "DELIVERY", "RTT",
+            "TIME",
+            "",
+            "TYPE",
+            "ACCOUNT",
+            "EVENT",
+            "ZONE",
+            "AREA",
+            if app.listening { "ANSWER" } else { "DELIVERY" },
+            if app.listening { "VIA" } else { "RTT" },
         ]
         .map(|h| Cell::from(h).style(bold(DIM))),
     )
@@ -440,6 +700,9 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
         if e.fault != super::Fault::None {
             flags.push('↯');
         }
+        if e.duplicate {
+            flags.push_str(" DUP");
+        }
         Row::new(vec![
             Cell::from(e.clock.clone()).style(fg(DIM)),
             Cell::from(category_glyph(e.category)).style(glyph_style),
@@ -452,7 +715,11 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
             Cell::from(zone).style(fg(TEXT)),
             Cell::from(area).style(fg(TEXT)),
             Cell::from(status).style(status_style),
-            Cell::from(e.rtt.map_or("".into(), ms)).style(fg(DIM)),
+            Cell::from(match &e.peer {
+                Some(p) => p.split(' ').next().unwrap_or("").to_string(),
+                None => e.rtt.map_or("".into(), ms),
+            })
+            .style(fg(DIM)),
         ])
     });
     let table = Table::new(
@@ -596,9 +863,27 @@ fn operator(e: &Entry) -> Vec<Line<'static>> {
         ]),
         Line::raw(""),
         kv("account", acct, AMBER),
-        kv("zone / user", zone, TEXT),
-        kv("area", area, TEXT),
+        kv(
+            if zone.starts_with('U') {
+                "user"
+            } else {
+                "zone"
+            },
+            zone.trim_start_matches('U').to_string(),
+            TEXT,
+        ),
+        kv("area / group", area, TEXT),
     ];
+    if let Some(peer) = &e.peer {
+        out.push(kv("from", printable_line(peer), TEXT));
+    }
+    if e.duplicate {
+        out.push(kv(
+            "duplicate",
+            "seen within 2 min — the panel retransmitted (or a replay)",
+            AMBER,
+        ));
+    }
     match &e.station {
         Ok(d) => {
             if let Some(ts) = d.timestamp {
@@ -646,6 +931,8 @@ fn operator(e: &Entry) -> Vec<Line<'static>> {
         Status::Pending => "waiting…".to_string(),
         Status::NoReply => "no reply — a real panel would retry, then dial backup".into(),
         Status::Failed(err) => format!("link error: {}", printable_line(err)),
+        Status::Silent => "nothing — the panel will time out and retry".into(),
+        s @ Status::Reply { .. } if e.message.is_none() => format!("{} sent back", s.token()),
         s @ Status::Reply { .. } => format!(
             "{}{}",
             s.token(),
@@ -653,7 +940,11 @@ fn operator(e: &Entry) -> Vec<Line<'static>> {
         ),
     };
     out.push(kv(
-        "station said",
+        if e.message.is_none() {
+            "we answered"
+        } else {
+            "station said"
+        },
         got,
         if e.status.delivered() {
             GREEN
@@ -663,6 +954,9 @@ fn operator(e: &Entry) -> Vec<Line<'static>> {
             RED
         },
     ));
+    for n in &e.notes {
+        out.push(kv("note", printable_line(n), AMBER));
+    }
     out.push(Line::raw(""));
     match &e.station {
         Ok(d) => {
@@ -819,7 +1113,7 @@ fn wire(e: &Entry) -> Vec<Line<'static>> {
                     for p in d.diags.iter().chain(problems) {
                         out.push(diag_line(p));
                     }
-                    if problems.is_empty() && !d.has_errors() {
+                    if e.message.is_some() && problems.is_empty() && !d.has_errors() {
                         out.push(Line::styled(
                             "  reply checks out: sequence, account and routing echoed",
                             fg(GREEN),
@@ -837,6 +1131,10 @@ fn wire(e: &Entry) -> Vec<Line<'static>> {
         Status::Failed(err) => out.push(section(
             &format!("<< link error: {}", printable_line(err)),
             RED,
+        )),
+        Status::Silent => out.push(section(
+            "<< the station stayed silent — the panel will time out and retry",
+            AMBER,
         )),
     }
     out
@@ -924,7 +1222,11 @@ fn eavesdropper(e: &Entry) -> Vec<Line<'static>> {
                 bold(RED),
             )]));
             out.push(Line::styled(
-                "    port can forge one just like it (or a fake 'all clear'). Press e to encrypt.",
+                if e.message.is_some() {
+                    "    port can forge one just like it (or a fake 'all clear'). Press e to encrypt."
+                } else {
+                    "    port can forge one just like it (or a fake 'all clear'). Turn on encryption in the panel."
+                },
                 bold(RED),
             ));
         }
@@ -993,24 +1295,43 @@ fn draw_telemetry(f: &mut Frame, app: &App, area: Rect) {
         ]
     };
     let mut l1 = Vec::new();
-    l1.extend(counter("TX", s.sent, MAGENTA));
-    l1.extend(counter("ACK", s.acked, GREEN));
-    l1.extend(counter("REFUSED", s.refused, RED));
-    l1.extend(counter("TIMEOUT", s.timeouts, AMBER));
-    l1.extend(counter("LINK ERR", s.errors, RED));
+    if app.listening {
+        l1.extend(counter("RX", s.sent, MAGENTA));
+        l1.extend(counter("ACK", s.acked, GREEN));
+        l1.extend(counter("NAK/DUH", s.refused, RED));
+        l1.extend(counter("SILENT", s.timeouts, AMBER));
+        l1.extend(counter("DUP", s.duplicates, AMBER));
+    } else {
+        l1.extend(counter("TX", s.sent, MAGENTA));
+        l1.extend(counter("ACK", s.acked, GREEN));
+        l1.extend(counter("REFUSED", s.refused, RED));
+        l1.extend(counter("TIMEOUT", s.timeouts, AMBER));
+        l1.extend(counter("LINK ERR", s.errors, RED));
+    }
     let bar_w = 24usize;
     let filled = ((rate / 100.0) * bar_w as f64).round() as usize;
     let l2 = Line::from(vec![
-        Span::styled(" delivery ", fg(DIM)),
+        Span::styled(
+            if app.listening {
+                " accepted "
+            } else {
+                " delivery "
+            },
+            fg(DIM),
+        ),
         Span::styled("█".repeat(filled), fg(GREEN)),
         Span::styled("░".repeat(bar_w - filled), fg(FAINT)),
         Span::styled(format!(" {rate:5.1}%"), bold(TEXT)),
         Span::styled(
-            format!(
-                "  rtt avg {} max {}",
-                ms(Duration::from_micros(avg)),
-                ms(Duration::from_micros(max))
-            ),
+            if app.listening {
+                String::new()
+            } else {
+                format!(
+                    "  rtt avg {} max {}",
+                    ms(Duration::from_micros(avg)),
+                    ms(Duration::from_micros(max))
+                )
+            },
             fg(DIM),
         ),
     ]);
@@ -1018,17 +1339,32 @@ fn draw_telemetry(f: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(vec![Line::from(l1), l2]).block(panel("TELEMETRY", BLUE, false)),
         stats,
     );
-    let data: Vec<u64> = app
-        .rtt_history
-        .iter()
-        .rev()
-        .take(spark.width.saturating_sub(2) as usize)
-        .rev()
-        .map(|v| v + 1)
-        .collect();
+    let cols = spark.width.saturating_sub(2) as usize;
+    let (data, title): (Vec<u64>, &str) = if app.listening {
+        // Messages per 10 s, newest on the right.
+        let mut buckets = vec![0u64; cols];
+        for t in &app.arrivals {
+            let age = (t.elapsed().as_secs() / 10) as usize;
+            if age < cols {
+                buckets[cols - 1 - age] += 1;
+            }
+        }
+        (buckets, "TRAFFIC · per 10 s")
+    } else {
+        (
+            app.rtt_history
+                .iter()
+                .rev()
+                .take(cols)
+                .rev()
+                .copied()
+                .collect(),
+            "ROUND TRIP",
+        )
+    };
     f.render_widget(
         Sparkline::default()
-            .block(panel("ROUND TRIP", BLUE, false))
+            .block(panel(title, BLUE, false))
             .data(&data)
             .style(fg(CYAN)),
         spark,
@@ -1071,7 +1407,17 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             );
         }
     }
-    let keys: &[(&str, &str)] = &[
+    let station_keys: &[(&str, &str)] = &[
+        ("q", "quit"),
+        ("↑↓", "select"),
+        ("g", "newest"),
+        ("v/tab", "inspect"),
+        ("PgUp/PgDn", "scroll"),
+        ("r", "reply mode"),
+        ("f", "station fault"),
+        ("x", "clear"),
+    ];
+    let panel_keys: &[(&str, &str)] = &[
         ("q", "quit"),
         ("1-0", "fire"),
         ("⏎", "keypad"),
@@ -1090,6 +1436,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ("<>", "user"),
         ("x", "clear"),
     ];
+    let keys = if app.listening {
+        station_keys
+    } else {
+        panel_keys
+    };
     let mut spans = Vec::new();
     for (k, v) in keys {
         spans.push(Span::styled(

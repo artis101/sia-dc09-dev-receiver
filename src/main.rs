@@ -441,6 +441,12 @@ struct ConsoleArgs {
     #[arg(value_name = "HOST:PORT")]
     target: Option<String>,
 
+    /// Station mode: listen for a real panel on [ADDR:]PORT (TCP and UDP)
+    /// and show what the monitoring station sees. A bare port listens on
+    /// every interface.
+    #[arg(short, long, value_name = "[ADDR:]PORT", conflicts_with = "target")]
+    listen: Option<String>,
+
     /// Use UDP instead of TCP (toggle with t)
     #[arg(short, long)]
     udp: bool,
@@ -498,6 +504,16 @@ fn console_cmd(args: ConsoleArgs) -> Res<ExitCode> {
     if args.heartbeat == Some(0) {
         return Err("--heartbeat must be at least 1 second".into());
     }
+    let listen = match args.listen.as_deref() {
+        None => None,
+        Some(spec) => Some(match spec.parse::<u16>() {
+            Ok(port) => bind_addr("0.0.0.0", port),
+            Err(_) => spec
+                .parse::<std::net::SocketAddr>()
+                .map_err(|_| format!("--listen {spec:?}: expected PORT or ADDR:PORT"))?
+                .to_string(),
+        }),
+    };
     console::run(console::Settings {
         target: args.target,
         udp: args.udp,
@@ -509,6 +525,7 @@ fn console_cmd(args: ConsoleArgs) -> Res<ExitCode> {
         station_mode: args.reply,
         heartbeat: args.heartbeat.map(Duration::from_secs),
         cid: args.cid,
+        listen,
     })?;
     Ok(ExitCode::SUCCESS)
 }
@@ -824,6 +841,7 @@ fn listen(args: ListenArgs) -> Res<ExitCode> {
         allow,
         supervision: args.supervision.map(Duration::from_secs),
         exec: args.exec.clone(),
+        observer: None,
     };
 
     #[cfg(unix)]

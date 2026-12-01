@@ -446,11 +446,14 @@ impl Decoded {
                 .collect::<Vec<_>>()
                 .join("; "),
             Event::Cid(cid) => format!(
-                "{}{} {} (group {}, zone/user {})",
-                cid.qualifier,
-                show(&cid.event),
-                cid.description.unwrap_or("(unknown code)"),
+                "{} (group {}, {} {})",
+                cid.summary(),
                 show(&cid.group),
+                if cid.address_is_user() {
+                    "user"
+                } else {
+                    "zone"
+                },
                 show(&cid.zone)
             ),
             Event::Unknown(text) => show(text),
@@ -590,14 +593,7 @@ impl Decoded {
                     }
                 }
                 Event::Cid(cid) => {
-                    line(
-                        "Event",
-                        format!(
-                            "{} — {}",
-                            show(&cid.event),
-                            cid.description.unwrap_or("unknown code")
-                        ),
-                    );
+                    line("Event", cid.summary());
                     line(
                         "Qualifier",
                         format!(
@@ -607,7 +603,17 @@ impl Decoded {
                         ),
                     );
                     line("Group", show(&cid.group));
-                    line("Zone/User", show(&cid.zone));
+                    line(
+                        if cid.address_is_user() {
+                            "User"
+                        } else {
+                            "Zone"
+                        },
+                        show(&cid.zone),
+                    );
+                    if cid.layout != crate::payload::CidLayout::Spaced {
+                        line("Layout", cid.layout.name().to_string());
+                    }
                 }
                 Event::Unknown(text) => line("Data", show(text)),
             }
@@ -721,6 +727,16 @@ impl Decoded {
                             .str("group", &cid.group)
                             .str("zone", &cid.zone)
                             .opt_str("description", cid.description)
+                            .str("summary", &cid.summary())
+                            .str(
+                                "address",
+                                if cid.address_is_user() {
+                                    "user"
+                                } else {
+                                    "zone"
+                                },
+                            )
+                            .str("layout", cid.layout.name())
                             .finish(),
                     );
                 }

@@ -1,6 +1,7 @@
-//! `console`: an interactive terminal UI where you play the alarm panel and
-//! watch, side by side, what the monitoring station receives, how it
-//! answers, and what someone on the network path could read.
+//! `console`: an interactive terminal UI showing what the monitoring station
+//! receives, how it answers, and what someone on the network path could
+//! read. Either you play the alarm panel (panel mode), or a real panel
+//! reports to the console (station mode, `--listen`).
 
 mod engine;
 mod ui;
@@ -10,7 +11,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use engine::{Done, Job, Station, StationMode};
+use engine::{Done, Job, Station, StationFault, StationMode};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use sia_dc09::client::check_reply;
@@ -18,6 +19,7 @@ use sia_dc09::crypto::Key;
 use sia_dc09::decode::{self, Decoded, KeyRing, ReplyKind, Window};
 use sia_dc09::frame::{Corrupt, Data, Diag, Encryption, FrameError, Message};
 use sia_dc09::payload::Event;
+use sia_dc09::server::Observed;
 use sia_dc09::timestamp::{Timestamp, now_unix};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver as Rx, Sender as Tx};
@@ -36,6 +38,8 @@ pub struct Settings {
     pub station_mode: String,
     pub heartbeat: Option<Duration>,
     pub cid: bool,
+    /// Station mode: listen here for a real panel instead of playing one.
+    pub listen: Option<String>,
 }
 
 /// One button on the panel keypad.
@@ -123,6 +127,9 @@ pub enum Category {
     Restore,
     OpenClose,
     Test,
+    /// Contact ID qualifier 6: a condition reported before, still present.
+    Status,
+    Info,
     Supervision,
     Unknown,
 }
@@ -135,6 +142,8 @@ impl Category {
             Category::Restore => "RESTORE",
             Category::OpenClose => "OPN/CLS",
             Category::Test => "TEST",
+            Category::Status => "STATUS",
+            Category::Info => "INFO",
             Category::Supervision => "SUPERV",
             Category::Unknown => "??????",
         }
@@ -156,17 +165,30 @@ pub fn classify(d: &Decoded) -> Category {
             Some(code) if code.ends_with('T') => Category::Trouble,
             _ => Category::Unknown,
         },
-        Event::Cid(cid) => {
-            let restore = cid.qualifier == '3';
-            match cid.event.chars().next() {
-                Some('4') => Category::OpenClose,
-                Some('6') => Category::Test,
-                _ if restore => Category::Restore,
-                Some('1') => Category::Alarm,
-                Some('2' | '3') => Category::Trouble,
-                _ => Category::Unknown,
-            }
-        }
+        Event::Cid(cid) => classify_cid(cid),
+        _ => Category::Unknown,
+    }
+}
+
+/// Contact ID: by qualifier (1 event, 3 restore, 6 status) and code range.
+fn classify_cid(cid: &sia_dc09::payload::CidPayload) -> Category {
+    let Ok(code) = cid.event.parse::<u16>() else {
+        return Category::Unknown;
+    };
+    let restore = match cid.qualifier {
+        '1' => false,
+        '3' => true,
+        '6' => return Category::Status,
+        _ => return Category::Unknown,
+    };
+    match code {
+        601..=616 => Category::Test,
+        600..=699 => Category::Info,
+        _ if cid.is_open_close() => Category::OpenClose,
+        _ if restore => Category::Restore,
+        374 => Category::Alarm,
+        100..=199 => Category::Alarm,
+        200..=599 => Category::Trouble,
         _ => Category::Unknown,
     }
 }
@@ -180,6 +202,8 @@ pub enum Status {
     },
     NoReply,
     Failed(String),
+    /// Station mode: the station did not answer.
+    Silent,
 }
 
 impl Status {
@@ -208,6 +232,7 @@ impl Status {
                 Err(_) => "???".into(),
             },
             Status::NoReply => "TIMEOUT".into(),
+            Status::Silent => "SILENT".into(),
             Status::Failed(_) => "ERROR".into(),
         }
     }
@@ -219,7 +244,14 @@ pub struct Entry {
     pub clock: String,
     pub sent_at: Instant,
     pub frame: Vec<u8>,
-    pub message: Message,
+    /// What the console's panel sent (panel mode only).
+    pub message: Option<Message>,
+    /// Where an incoming frame came from (station mode), e.g. `tcp 10.0.0.5:4021`.
+    pub peer: Option<String>,
+    /// The station saw this message within the last two minutes.
+    pub duplicate: bool,
+    /// The station's remarks (policy decisions, withheld replies).
+    pub notes: Vec<String>,
     pub encrypted: bool,
     pub fault: Fault,
     /// The frame as the station decodes it (with the key).
@@ -266,6 +298,7 @@ impl View {
 }
 
 pub struct Stats {
+    pub duplicates: u64,
     pub sent: u64,
     pub acked: u64,
     pub refused: u64,
@@ -301,6 +334,12 @@ pub struct App {
     pub view: View,
     pub scroll: u16,
     pub station: Option<Station>,
+    /// Station mode: a real panel reports to us.
+    pub listening: bool,
+    /// Arrival times of incoming frames, for the traffic graph.
+    pub arrivals: VecDeque<Instant>,
+    /// This machine's address on the network, to point the panel at.
+    pub lan_ip: Option<std::net::IpAddr>,
     pub station_log: VecDeque<String>,
     pub input: Option<String>,
     pub flash: Option<(Instant, String)>,
@@ -315,6 +354,7 @@ pub struct App {
     jobs: Tx<Job>,
     done: Rx<Done>,
     logs: Option<Rx<String>>,
+    frames: Option<Rx<Observed>>,
     pub quit: bool,
 }
 
@@ -329,14 +369,27 @@ impl App {
                 s.station_mode
             )
         })?;
-        let (station, logs, target) = match &s.target {
-            Some(t) => (None, None, t.clone()),
-            None => {
-                let (station, logs) = Station::start(mode, s.keys.clone())
-                    .map_err(|e| format!("could not start the built-in station: {e}"))?;
+        let (station, feeds, target) = match (&s.target, &s.listen) {
+            (Some(t), _) => (None, None, t.clone()),
+            (None, bind) => {
+                let (station, feeds) = Station::start(mode, s.keys.clone(), bind.as_deref())
+                    .map_err(|e| match bind {
+                        Some(b) => format!("could not listen on {b}: {e}"),
+                        None => format!("could not start the built-in station: {e}"),
+                    })?;
                 let target = station.addr.to_string();
-                (Some(station), Some(logs), target)
+                (Some(station), Some(feeds), target)
             }
+        };
+        let listening = s.listen.is_some();
+        let lan_ip = match station.as_ref() {
+            Some(st) if listening && !st.addr.ip().is_unspecified() => Some(st.addr.ip()),
+            Some(_) if listening => engine::lan_ip(),
+            _ => None,
+        };
+        let (logs, frames) = match feeds {
+            Some(f) => (Some(f.log), f.frames),
+            None => (None, None),
         };
         let (jobs, done) = engine::spawn_sender(target.clone(), s.udp, s.timeout);
         let key = s
@@ -366,17 +419,25 @@ impl App {
             seq: 1,
             entries: Vec::new(),
             next_id: 1,
-            focus: Focus::Keypad,
+            focus: if listening {
+                Focus::Queue
+            } else {
+                Focus::Keypad
+            },
             keypad: 0,
             selected: 0,
             view: View::Operator,
             scroll: 0,
             station,
+            listening,
+            arrivals: VecDeque::new(),
+            lan_ip,
             station_log: VecDeque::new(),
             input: None,
             flash: None,
             rtt_history: VecDeque::new(),
             stats: Stats {
+                duplicates: 0,
                 sent: 0,
                 acked: 0,
                 refused: 0,
@@ -390,9 +451,15 @@ impl App {
             jobs,
             done,
             logs,
+            frames,
             quit: false,
         };
-        if app.station.is_some() {
+        if listening {
+            app.say(format!(
+                "station listening on {} (tcp+udp) — point the panel here",
+                app.target
+            ));
+        } else if app.station.is_some() {
             app.say(format!(
                 "built-in station up on {} — reply mode {}",
                 app.target,
@@ -505,7 +572,10 @@ impl App {
                 clock: Timestamp::now().to_string()[..8].to_string(),
                 sent_at: Instant::now(),
                 frame,
-                message,
+                message: Some(message),
+                peer: None,
+                duplicate: false,
+                notes: Vec::new(),
                 encrypted: key.is_some(),
                 fault: self.fault,
                 station,
@@ -533,7 +603,10 @@ impl App {
             entry.rtt = Some(done.rtt);
             entry.status = match done.result {
                 Ok(Some(raw)) => {
-                    let decoded = check_reply(&entry.message, entry.encrypted, &raw, &keys);
+                    let Some(sent) = &entry.message else {
+                        continue;
+                    };
+                    let decoded = check_reply(sent, entry.encrypted, &raw, &keys);
                     Status::Reply {
                         raw,
                         decoded: Box::new(decoded),
@@ -557,6 +630,15 @@ impl App {
                 }
             }
         }
+        let mut incoming = Vec::new();
+        if let Some(frames) = &self.frames {
+            while let Ok(o) = frames.try_recv() {
+                incoming.push(o);
+            }
+        }
+        for o in incoming {
+            self.ingest(o);
+        }
         if let Some(logs) = &self.logs {
             while let Ok(block) = logs.try_recv() {
                 for line in block.lines() {
@@ -572,6 +654,76 @@ impl App {
                 self.last_heartbeat = Instant::now();
                 self.fire(HEARTBEAT);
             }
+        }
+    }
+
+    /// Station mode: record a frame a real panel sent, and our answer.
+    fn ingest(&mut self, o: Observed) {
+        if o.frame.len() < 2 {
+            return;
+        }
+        let inner = &o.frame[1..o.frame.len() - 1];
+        let window = Window::default();
+        let station = decode::decode(inner, &self.keys, Some(o.at), window);
+        let eavesdropper = decode::decode(inner, &KeyRing::default(), Some(o.at), window);
+        let verdict = station.as_ref().ok().and_then(decode::standard_reply);
+        let category = station.as_ref().map_or(Category::Unknown, classify);
+        let encrypted = station.as_ref().is_ok_and(|d| d.frame.encrypted);
+        let status = match o.reply {
+            Some(reply) if reply.len() >= 2 => {
+                let raw = reply[1..reply.len() - 1].to_vec();
+                let decoded =
+                    decode::decode(&raw, &self.keys, None, window).map(|d| (d, Vec::new()));
+                self.last_tx = Some(Instant::now());
+                Status::Reply {
+                    raw,
+                    decoded: Box::new(decoded),
+                }
+            }
+            _ => Status::Silent,
+        };
+        match &status {
+            s if s.delivered() => self.stats.acked += 1,
+            Status::Reply { .. } => self.stats.refused += 1,
+            _ => self.stats.timeouts += 1,
+        }
+        self.stats.sent += 1;
+        if o.duplicate {
+            self.stats.duplicates += 1;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let clock = Timestamp::from_unix(o.at).to_string();
+        self.entries.insert(
+            0,
+            Entry {
+                id,
+                clock: clock[..8.min(clock.len())].to_string(),
+                sent_at: Instant::now(),
+                frame: o.frame,
+                message: None,
+                peer: Some(format!("{} {}", o.transport, o.peer)),
+                duplicate: o.duplicate,
+                notes: o.notes,
+                encrypted,
+                fault: Fault::None,
+                station,
+                eavesdropper,
+                verdict,
+                category,
+                status,
+                rtt: None,
+            },
+        );
+        self.entries.truncate(MAX_ENTRIES);
+        // Keep the operator's selection on the same message while browsing.
+        if self.selected > 0 {
+            self.selected = (self.selected + 1).min(self.entries.len() - 1);
+        }
+        self.last_rx = Some(Instant::now());
+        self.arrivals.push_back(Instant::now());
+        while self.arrivals.len() > 5000 {
+            self.arrivals.pop_front();
         }
     }
 
@@ -605,6 +757,10 @@ impl App {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.listening {
+            self.station_key(key.code, ctrl);
+            return;
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => self.quit = true,
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
@@ -684,7 +840,6 @@ impl App {
                 if let Some(station) = self.station.as_mut() {
                     let mode = station.mode.next();
                     station.set_mode(mode);
-                    let _ = self.jobs.send(Job::Disconnect);
                     self.say(format!("station reply mode → {}", mode.label()));
                 } else {
                     self.say("remote station — its reply behaviour is not ours to change");
@@ -711,6 +866,64 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Keys in station mode: the panel sends, the operator watches.
+    fn station_key(&mut self, code: KeyCode, ctrl: bool) {
+        match code {
+            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.selected = 0;
+                self.scroll = 0;
+            }
+            KeyCode::Char('r') => {
+                if let Some(station) = self.station.as_mut() {
+                    let mode = station.mode.next();
+                    station.set_mode(mode);
+                    self.say(format!("station now answers {}", mode.label()));
+                }
+            }
+            KeyCode::Char('f') => {
+                if let Some(station) = self.station.as_mut() {
+                    let fault = station.fault.next();
+                    station.set_fault(fault);
+                    self.say(format!("station fault: {}", fault.label()));
+                }
+            }
+            KeyCode::Char('v') | KeyCode::Right | KeyCode::Tab => self.cycle_view(1),
+            KeyCode::Left | KeyCode::BackTab => self.cycle_view(-1),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
+            KeyCode::Char('x') => {
+                self.entries.clear();
+                self.station_log.clear();
+                self.selected = 0;
+                self.say("screens cleared");
+            }
+            KeyCode::Char(_) | KeyCode::Enter => self.say(
+                "station mode: events come from the panel — r reply · f fault · v inspect · q quit",
+            ),
+            _ => {}
+        }
+    }
+
+    fn cycle_view(&mut self, delta: i32) {
+        let n = View::ALL.len() as i32;
+        let i = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0) as i32;
+        self.view = View::ALL[(i + delta).rem_euclid(n) as usize];
+        self.scroll = 0;
+    }
+
+    /// Port the station listens on.
+    pub fn listen_port(&self) -> u16 {
+        self.station.as_ref().map_or(0, |s| s.addr.port())
+    }
+
+    pub fn station_fault(&self) -> Option<StationFault> {
+        self.station.as_ref().map(|s| s.fault)
     }
 
     fn move_cursor(&mut self, delta: i32) {
@@ -796,6 +1009,7 @@ mod tests {
             station_mode: "AUTO".into(),
             heartbeat: None,
             cid: false,
+            listen: None,
         }
     }
 
@@ -873,10 +1087,90 @@ mod tests {
 
         app.fault = Fault::None;
         app.station.as_mut().unwrap().set_mode(StationMode::Duh);
-        let _ = app.jobs.send(Job::Disconnect);
         app.fire(0);
         wait(&mut app);
         assert_eq!(app.entries[0].status.token(), "DUH");
+        for view in View::ALL {
+            app.view = view;
+            let _ = screen(&app);
+        }
+    }
+
+    /// Station mode: a "real" panel (a plain client) reports in over one TCP
+    /// connection; the console records it, and reply mode changes apply to
+    /// that open connection.
+    #[test]
+    fn station_mode_sees_a_real_panel() {
+        let key = sia_dc09::crypto::key_candidates("ascii:0123456789abcdef").unwrap();
+        let keys = KeyRing {
+            keys: key.clone(),
+            ..KeyRing::default()
+        };
+        let mut s = settings(keys);
+        s.listen = Some("127.0.0.1:0".into());
+        let mut app = App::new(s).unwrap();
+        assert!(app.listening);
+        let mut panel =
+            sia_dc09::client::Client::new(&app.target, false, Duration::from_secs(3)).unwrap();
+        let send = |panel: &mut sia_dc09::client::Client, id: &str, seq: u16, body: &str| {
+            let m = Message {
+                id: id.into(),
+                seq: format!("{seq:04}"),
+                prefix: Some("0".into()),
+                account: Some("1234".into()),
+                data: Data {
+                    body: body.into(),
+                    timestamp: Some(Timestamp::now().to_string()),
+                    ..Data::default()
+                },
+                ..Message::default()
+            };
+            let enc = Encryption {
+                key: &key[0].bytes,
+                pad: None,
+            };
+            panel
+                .exchange(&m.encode(Some(&enc), Corrupt::None))
+                .unwrap()
+        };
+        assert!(send(&mut panel, "ADM-CID", 1, "#1234|1130 01 005").is_some());
+        assert!(send(&mut panel, "ADM-CID", 2, "#1234|340101003").is_some());
+        assert!(send(&mut panel, "ADM-CID", 3, "#1234|6602 00 000").is_some());
+        assert!(send(&mut panel, "SIA-DCS", 4, "#1234|Nri1/FA012^Kitchen^").is_some());
+        assert!(send(&mut panel, "NULL", 5, "").is_some());
+        app.station.as_mut().unwrap().set_mode(StationMode::Silent);
+        assert!(send(&mut panel, "ADM-CID", 6, "#1234|1130 01 006").is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.entries.len() < 6 {
+            assert!(Instant::now() < deadline, "station did not report frames");
+            std::thread::sleep(Duration::from_millis(10));
+            app.pump();
+        }
+        let e = &app.entries;
+        assert!(matches!(e[0].status, Status::Silent));
+        assert_eq!(e[1].category, Category::Supervision);
+        assert_eq!(e[2].category, Category::Alarm);
+        assert_eq!(e[3].category, Category::Status, "Q6 test report");
+        assert_eq!(e[4].category, Category::OpenClose, "compact 3401 = arm");
+        assert_eq!(e[5].category, Category::Alarm);
+        assert!(e[5].status.delivered(), "encrypted ACK sent back");
+        assert_eq!(app.stats.acked, 5);
+        assert_eq!(app.stats.timeouts, 1);
+
+        let s = screen(&app);
+        assert!(s.contains("REPORTING PANELS"), "{s}");
+        assert!(s.contains("#1234"), "{s}");
+        assert!(s.contains("E130 Burglary alarm"), "{s}");
+        assert!(s.contains("CLOSING (armed)"), "{s}");
+        assert!(s.contains("Kitchen"), "{s}");
+        app.selected = 4;
+        app.view = View::Operator;
+        let d = app.entries[4].station.as_ref().unwrap();
+        assert!(
+            d.diags.iter().any(|x| x.code == "cid-layout"),
+            "compact layout flagged"
+        );
         for view in View::ALL {
             app.view = view;
             let _ = screen(&app);
@@ -910,6 +1204,11 @@ mod tests {
         assert_eq!(cat("ADM-CID", "#1234|3130 01 001"), Category::Restore);
         assert_eq!(cat("ADM-CID", "#1234|1301 01 000"), Category::Trouble);
         assert_eq!(cat("ADM-CID", "#1234|3401 01 001"), Category::OpenClose);
+        assert_eq!(cat("ADM-CID", "#1234|6130 01 001"), Category::Status);
+        assert_eq!(cat("ADM-CID", "#1234|1570 01 001"), Category::Trouble);
+        assert_eq!(cat("ADM-CID", "#1234|1602 00 000"), Category::Test);
+        assert_eq!(cat("ADM-CID", "#1234|1625 00 000"), Category::Info);
+        assert_eq!(cat("ADM-CID", "#1234|4130 01 001"), Category::Unknown);
         assert_eq!(cat("NULL", ""), Category::Supervision);
     }
 }

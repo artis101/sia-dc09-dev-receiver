@@ -1,14 +1,16 @@
 //! The moving parts behind the console: a background sender (the panel's
-//! communicator) and an optional built-in monitoring station.
+//! communicator) and a monitoring station, either private to the console
+//! or listening on the network for a real panel.
 
 use sia_dc09::client::Client;
 use sia_dc09::decode::{KeyRing, ReplyKind};
+use sia_dc09::frame::Corrupt;
 use sia_dc09::log::{Format, Output};
-use sia_dc09::server::{Config, Faults, Receiver, ReplyMode};
+use sia_dc09::server::{Config, Faults, Observed, Receiver, ReplyMode};
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver as Rx, Sender as Tx};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Work for the communicator thread.
@@ -19,8 +21,6 @@ pub enum Job {
     },
     /// Switch between TCP (false) and UDP (true); drops the connection.
     Transport(bool),
-    /// Drop the TCP connection so the next message opens a new one.
-    Disconnect,
 }
 
 /// Outcome of one transmission.
@@ -44,11 +44,6 @@ pub fn spawn_sender(target: String, udp: bool, timeout: Duration) -> (Tx<Job>, R
                     Job::Transport(u) => {
                         udp = u;
                         client = None;
-                    }
-                    Job::Disconnect => {
-                        if let Some(c) = client.as_mut() {
-                            c.disconnect();
-                        }
                     }
                     Job::Send { id, frame } => {
                         let started = Instant::now();
@@ -126,23 +121,59 @@ impl StationMode {
         StationMode::ALL[(i + 1) % StationMode::ALL.len()]
     }
 
-    fn config(self, keys: KeyRing) -> Config {
-        let reply = match self {
+    fn reply(self) -> ReplyMode {
+        match self {
             StationMode::Auto => ReplyMode::Auto,
             StationMode::Ack | StationMode::Flaky => ReplyMode::Fixed(ReplyKind::Ack),
             StationMode::Nak => ReplyMode::Fixed(ReplyKind::Nak),
             StationMode::Duh => ReplyMode::Fixed(ReplyKind::Duh),
             StationMode::Silent => ReplyMode::Silent,
-        };
-        Config {
-            reply,
-            keys,
-            faults: Faults {
-                drop_every: if self == StationMode::Flaky { 2 } else { 0 },
-                ..Faults::default()
-            },
-            ..Config::default()
         }
+    }
+}
+
+/// Station-side misbehaviour, to see how the panel copes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StationFault {
+    None,
+    Late,
+    BadCrc,
+    BadLength,
+}
+
+impl StationFault {
+    pub fn label(self) -> &'static str {
+        match self {
+            StationFault::None => "none",
+            StationFault::Late => "reply 3 s late",
+            StationFault::BadCrc => "reply with bad CRC",
+            StationFault::BadLength => "reply with bad length",
+        }
+    }
+
+    pub fn next(self) -> StationFault {
+        match self {
+            StationFault::None => StationFault::Late,
+            StationFault::Late => StationFault::BadCrc,
+            StationFault::BadCrc => StationFault::BadLength,
+            StationFault::BadLength => StationFault::None,
+        }
+    }
+}
+
+fn faults(mode: StationMode, fault: StationFault) -> Faults {
+    Faults {
+        delay: if fault == StationFault::Late {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        },
+        drop_every: if mode == StationMode::Flaky { 2 } else { 0 },
+        corrupt: match fault {
+            StationFault::BadCrc => Corrupt::Crc,
+            StationFault::BadLength => Corrupt::Length,
+            _ => Corrupt::None,
+        },
     }
 }
 
@@ -159,79 +190,108 @@ impl Write for ChannelSink {
     }
 }
 
-/// A monitoring station running inside the console, on loopback.
+/// A monitoring station run by the console.
 pub struct Station {
     pub addr: SocketAddr,
     pub mode: StationMode,
-    keys: KeyRing,
-    log_tx: Tx<String>,
-    current: Arc<Mutex<Arc<Receiver>>>,
+    pub fault: StationFault,
+    rx: Arc<Receiver>,
 }
 
-fn receiver(mode: StationMode, keys: KeyRing, log: &Tx<String>) -> Arc<Receiver> {
-    let out = Output::new(Format::Text, false, Box::new(ChannelSink(log.clone())));
-    Arc::new(Receiver::new(mode.config(keys), out))
+/// What a running station reports back to the console.
+pub struct StationFeeds {
+    pub log: Rx<String>,
+    /// Every frame handled (only for a public station).
+    pub frames: Option<Rx<Observed>>,
+}
+
+fn bind_pair(addr: &str) -> io::Result<(TcpListener, UdpSocket)> {
+    let tcp = TcpListener::bind(addr)?;
+    let udp = UdpSocket::bind(tcp.local_addr()?)?;
+    Ok((tcp, udp))
 }
 
 impl Station {
-    /// Bind TCP and UDP on the same loopback port and start serving.
-    pub fn start(mode: StationMode, keys: KeyRing) -> io::Result<(Station, Rx<String>)> {
-        let (log_tx, log_rx) = mpsc::channel();
-        // The UDP port can be taken by someone else; try a few TCP ports.
-        let mut attempt = 0;
-        let (tcp, udp) = loop {
-            let tcp = TcpListener::bind("127.0.0.1:0")?;
-            match UdpSocket::bind(tcp.local_addr()?) {
-                Ok(udp) => break (tcp, udp),
-                Err(e) if attempt >= 4 => return Err(e),
-                Err(_) => attempt += 1,
+    /// Start a station on TCP and UDP. With `bind`, listen there for a real
+    /// panel; without it, on a free loopback port for the console's own panel.
+    pub fn start(
+        mode: StationMode,
+        keys: KeyRing,
+        bind: Option<&str>,
+    ) -> io::Result<(Station, StationFeeds)> {
+        let (tcp, udp) = match bind {
+            Some(addr) => bind_pair(addr)?,
+            // The UDP port can be taken by someone else; try a few.
+            None => {
+                let mut attempt = 0;
+                loop {
+                    match bind_pair("127.0.0.1:0") {
+                        Ok(pair) => break pair,
+                        Err(e) if attempt >= 4 => return Err(e),
+                        Err(_) => attempt += 1,
+                    }
+                }
             }
         };
         let addr = tcp.local_addr()?;
-        let current = Arc::new(Mutex::new(receiver(mode, keys.clone(), &log_tx)));
+        let (log_tx, log) = mpsc::channel();
+        let (observer, frames) = if bind.is_some() {
+            let (tx, rx) = mpsc::channel::<Observed>();
+            let observer: sia_dc09::server::Observer = Arc::new(move |o| {
+                let _ = tx.send(o);
+            });
+            (Some(observer), Some(rx))
+        } else {
+            (None, None)
+        };
+        let cfg = Config {
+            reply: mode.reply(),
+            keys,
+            faults: faults(mode, StationFault::None),
+            observer,
+            ..Config::default()
+        };
+        let out = Output::new(Format::Text, false, Box::new(ChannelSink(log_tx)));
+        let rx = Arc::new(Receiver::new(cfg, out));
 
-        let cur = Arc::clone(&current);
+        let tcp_rx = Arc::clone(&rx);
         std::thread::Builder::new()
             .name("station-tcp".into())
-            .spawn(move || {
-                for stream in tcp.incoming().flatten() {
-                    let rx = Arc::clone(&cur.lock().unwrap_or_else(|e| e.into_inner()));
-                    let _ = std::thread::Builder::new()
-                        .name("station-conn".into())
-                        .spawn(move || rx.serve_tcp(stream));
-                }
-            })?;
-
-        let cur = Arc::clone(&current);
+            .spawn(move || tcp_rx.run_tcp(tcp))?;
+        let udp_rx = Arc::clone(&rx);
         std::thread::Builder::new()
             .name("station-udp".into())
-            .spawn(move || {
-                let mut buf = vec![0u8; 8192];
-                while let Ok((n, peer)) = udp.recv_from(&mut buf) {
-                    let rx = Arc::clone(&cur.lock().unwrap_or_else(|e| e.into_inner()));
-                    if let Some(reply) = rx.handle_datagram(&buf[..n], peer) {
-                        let _ = udp.send_to(&reply, peer);
-                    }
-                }
-            })?;
+            .spawn(move || udp_rx.run_udp(udp))?;
 
         Ok((
             Station {
                 addr,
                 mode,
-                keys,
-                log_tx,
-                current,
+                fault: StationFault::None,
+                rx,
             },
-            log_rx,
+            StationFeeds { log, frames },
         ))
     }
 
-    /// Change how the station answers. Connections opened from now on use
-    /// the new behaviour; the caller should drop its current connection.
+    /// Change how the station answers, effective for open connections too.
     pub fn set_mode(&mut self, mode: StationMode) {
         self.mode = mode;
-        let rx = receiver(mode, self.keys.clone(), &self.log_tx);
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = rx;
+        self.rx.set_reply_mode(mode.reply());
+        self.rx.set_faults(faults(mode, self.fault));
     }
+
+    pub fn set_fault(&mut self, fault: StationFault) {
+        self.fault = fault;
+        self.rx.set_faults(faults(self.mode, fault));
+    }
+}
+
+/// This machine's address on the local network: the source address the OS
+/// would use to reach a public host. Connecting a UDP socket sends nothing.
+pub fn lan_ip() -> Option<std::net::IpAddr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }

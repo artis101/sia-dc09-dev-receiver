@@ -5,6 +5,13 @@
 ### Added
 
 - `console`: an interactive terminal UI. You play the alarm panel, and see what the monitoring station decodes, how it answers, and what an eavesdropper reads. It includes a built-in station with switchable reply modes, fault injection, and SIA and Contact ID formats. It is the default `console` cargo feature and pulls in `ratatui` and `crossterm`; build with `--no-default-features` to leave it out.
+- `console --listen [ADDR:]PORT`: station mode. A real panel reports to the console, which shows what the monitoring station sees. Reply mode and reply faults can be changed while the panel stays connected.
+- Contact ID:
+  - Compact (`QEEEGGZZZ`) and `18`-prefixed layouts are decoded and flagged with `cid-layout`; non-canonical spacing with `cid-spacing`; hex letters with `cid-hex-digit`.
+  - Events are described with their qualifier: E/R/P, restored, and OPENING/CLOSING for open/close.
+  - The third field is labelled as a zone or a user number by event code.
+  - JSON output adds `summary`, `address` and `layout`.
+- Library: `server::Config::observer` reports every handled frame with the reply sent. `Receiver::set_reply_mode` and `set_faults` change behaviour at run time.
 
 ## 0.2.1 — 2026-12-01
 
