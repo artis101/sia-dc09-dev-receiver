@@ -21,7 +21,7 @@ path = "src/main.rs"
 
 [dependencies]
 aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
+cbc = { version = "0.2", features = ["alloc"] }
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 
