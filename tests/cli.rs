@@ -34,21 +34,40 @@ fn start(extra: &[&str]) -> (Server, BufReader<std::process::ChildStdout>) {
 
 /// `prefix` goes before the listener options (e.g. the `listen` subcommand).
 fn start_with(prefix: &[&str], extra: &[&str]) -> (Server, BufReader<std::process::ChildStdout>) {
-    let port = free_port();
-    let mut child = Command::new(BIN)
-        .args(prefix)
-        .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
-        .args(extra)
-        .env_remove("SIA_DC09_KEY")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    assert!(line.contains("listening"), "{line}");
-    (Server { child, port }, out)
+    // The port is picked by probing TCP only and released before the
+    // receiver binds it (TCP and UDP), so another process can take it in
+    // between. Try again with a fresh port if the receiver could not start.
+    let mut last_error = String::new();
+    for _ in 0..10 {
+        let port = free_port();
+        let mut child = Command::new(BIN)
+            .args(prefix)
+            .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
+            .args(extra)
+            .env_remove("SIA_DC09_KEY")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        if line.contains("listening") {
+            return (Server { child, port }, out);
+        }
+        let _ = child.kill();
+        let mut stderr = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut stderr);
+        }
+        let _ = child.wait();
+        last_error = format!("stdout: {line:?} stderr: {stderr:?}");
+        assert!(
+            stderr.contains("failed to bind"),
+            "receiver did not start: {last_error}"
+        );
+    }
+    panic!("receiver did not start after 10 attempts: {last_error}");
 }
 
 fn run(args: &[&str]) -> (i32, String) {
