@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-01
 
 The receiver grew into a toolkit. Existing command lines keep working, with the behaviour changes listed below.
 
