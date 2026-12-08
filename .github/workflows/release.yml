@@ -31,7 +31,7 @@ jobs:
       - run: cross build --release --locked --target ${{ matrix.target }}
       - run: tar -C target/${{ matrix.target }}/release -czf sia-dc09-dev-receiver-${{ matrix.archive }}.tar.gz sia-dc09-dev-receiver
       - run: shasum -a 256 sia-dc09-dev-receiver-${{ matrix.archive }}.tar.gz > sia-dc09-dev-receiver-${{ matrix.archive }}.tar.gz.sha256
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             sia-dc09-dev-receiver-${{ matrix.archive }}.tar.gz
@@ -58,7 +58,7 @@ jobs:
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: tar -C target/${{ matrix.target }}/release -czf sia-dc09-dev-receiver-${{ matrix.archive }}.tar.gz sia-dc09-dev-receiver
       - run: shasum -a 256 sia-dc09-dev-receiver-${{ matrix.archive }}.tar.gz > sia-dc09-dev-receiver-${{ matrix.archive }}.tar.gz.sha256
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             sia-dc09-dev-receiver-${{ matrix.archive }}.tar.gz
@@ -77,7 +77,7 @@ jobs:
         run: |
           Compress-Archive -Path target/release/sia-dc09-dev-receiver.exe -DestinationPath sia-dc09-dev-receiver-windows-x86_64.zip
           "$((Get-FileHash sia-dc09-dev-receiver-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower())  sia-dc09-dev-receiver-windows-x86_64.zip" | Out-File -Encoding ascii sia-dc09-dev-receiver-windows-x86_64.zip.sha256
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             sia-dc09-dev-receiver-windows-x86_64.zip
